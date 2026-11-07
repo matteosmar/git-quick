@@ -1006,6 +1006,12 @@ def run_hook():
     progetti attivi dentro (o sopra) la cartella di lavoro. L'elenco e' riletto a ogni esecuzione, quindi
     attivare/disattivare l'opzione vale subito, anche mentre l'IA sta ancora lavorando."""
     cfg = Config()
+    ai = cfg.d.get("ai_auto") or {}
+    args = [a for a in sys.argv[sys.argv.index("--hook") + 1:] if not a.startswith("{")] if "--hook" in sys.argv else []
+    tool = args[0] if args else "claude"                    # senza id (vecchio hook) = Claude
+    if not ai.get("active") or tool not in ai.get("selected", []):
+        LOG.debug("Hook: AI-Auto commit non attivo per %s, esco", tool)
+        return
     cwd = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     if len(sys.argv) > 2 and sys.argv[-1].startswith("{"):     # Codex passa un JSON come ultimo argomento
         try:
@@ -1055,12 +1061,13 @@ def run_hook():
             pass
 
 
-def hook_command():
+def hook_command(tool="claude"):
+    """Comando che lo strumento `tool` lancia a fine lavoro: l'id dice a GitQuick chi lo ha chiamato."""
     if getattr(sys, "frozen", False):
-        cmd = f'"{sys.executable}" --hook'
+        cmd = f'"{sys.executable}" --hook {tool}'
     else:
         pyw = sys.executable.replace("python.exe", "pythonw.exe")
-        cmd = f'"{pyw}" "{Path(__file__).resolve()}" --hook'
+        cmd = f'"{pyw}" "{Path(__file__).resolve()}" --hook {tool}'
     return cmd.replace("\\", "/")
 
 
@@ -1073,7 +1080,7 @@ def _load_claude_settings():
 
 def _is_ours(h):
     c = h.get("command", "").lower()
-    return "gitquick" in c and c.endswith("--hook")
+    return "gitquick" in c and " --hook" in c
 
 
 def hook_installed():
@@ -1127,13 +1134,6 @@ def project_snapshot(p):
         d["branch"] = git(p, "branch", "--show-current", check=False)
         lines = [l for l in git(p, "status", "--porcelain", "-uall", check=False).splitlines() if l.strip()]
         d["changes"] = len(lines)
-        mt = 0
-        for l in lines[:300]:
-            try:
-                mt = max(mt, os.path.getmtime(os.path.join(p, re.sub(r"^\s*\S+\s+", "", l).split(" -> ")[-1].strip().strip('"'))))
-            except OSError:
-                pass
-        d["quiet"] = (time.time() - mt) if mt else 9999
         a = git(p, "rev-list", "--count", "@{u}..HEAD", check=False)
         d["ahead"] = int(a) if a.isdigit() else 0
         d["last"] = git(p, "log", "-1", "--format=%cI", check=False)
@@ -1146,6 +1146,217 @@ def project_snapshot(p):
 
 def can_commit(st):
     return bool(st.get("repo") and st.get("remote") and (st.get("changes") or st.get("ahead")))
+
+
+# ───────────────────────── AI-Auto commit: IA disponibili e pannello ─────────────────────────
+# Si aggiungono solo le IA che hanno un modo affidabile di avvisare a fine lavoro (hook ufficiale).
+def _claude_stop_hook():
+    set_hook(True)                       # riscrive sempre il comando: aggiorna anche un percorso vecchio
+    return "hook Stop in ~/.claude/settings.json"
+
+
+# Per ogni IA: nome, colore e "install" = TUTTI i metodi con cui avvisa a fine lavoro (si installano insieme).
+# Per aggiungere un'IA: una voce qui + le sue funzioni install (ognuna fa lanciare `GitQuick --hook <id>`).
+AI_TOOLS = {
+    "claude": {"name": "Claude Code", "color": "#d97757", "install": [_claude_stop_hook]},
+}
+
+
+def install_tool_hooks(tools, log=lambda m: None):
+    """Installa tutti i metodi di avviso di fine lavoro per le IA scelte. Un errore non blocca gli altri."""
+    for t in tools:
+        for fn in AI_TOOLS.get(t, {}).get("install", []):
+            try:
+                log(f"🔗 {AI_TOOLS[t]['name']}: {fn()}")
+            except Exception as ex:
+                LOG.warning("install hook %s fallito", t, exc_info=True)
+                log(f"⚠ {AI_TOOLS[t]['name']}: hook non installato ({simple_error(ex)})")
+
+
+def ai_logo(tool, size):
+    """Logo stilizzato disegnato con Pillow (nessun file esterno)."""
+    import math
+    from PIL import Image, ImageDraw
+    S = 512
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    col = AI_TOOLS[tool]["color"]
+    d.rounded_rectangle((0, 0, S - 1, S - 1), radius=120, fill="#26201c")
+    cx = cy = S / 2
+    for i in range(12):
+        ang = math.radians(i * 30 + 8)
+        r = 190 if i % 2 == 0 else 145
+        x1, y1 = cx + math.cos(ang) * 30, cy + math.sin(ang) * 30
+        x2, y2 = cx + math.cos(ang) * r, cy + math.sin(ang) * r
+        d.line((x1, y1, x2, y2), fill=col, width=36)
+        d.ellipse((x2 - 18, y2 - 18, x2 + 18, y2 + 18), fill=col)
+    d.ellipse((cx - 48, cy - 48, cx + 48, cy + 48), fill=col)
+    im = im.resize((256, 256), Image.LANCZOS)
+    return ctk.CTkImage(light_image=im, dark_image=im, size=(size, size))
+
+
+class AIAutoPanel(ctk.CTkFrame):
+    """4 caselle: '+' per aggiungere un'IA, clic per selezionarla. Salva / Salva e attiva."""
+
+    def __init__(self, parent, app, project=None, on_done=None, full=False, size=140):
+        super().__init__(parent, fg_color="transparent")
+        self.app, self.project, self.on_done, self.full, self.size = app, project, on_done, full, size
+        cfg = app.ai_cfg()
+        self.slots = (list(cfg.get("slots", [])) + [None] * 4)[:4]
+        self.selected = {t for t in cfg.get("selected", []) if t in self.slots}
+        self.imgs = []
+        self.grid_f = ctk.CTkFrame(self, fg_color="transparent")
+        self.grid_f.pack()
+        self.hint = ctk.CTkLabel(self, text="", anchor="w", font=("Segoe UI", 12))
+        self.hint.pack(fill="x", pady=(10, 6))
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x")
+        self.b_save = app.btn(bar, "Salva", lambda: self.save(False), height=30, width=96)
+        self.b_save.pack(side="left")
+        self.b_act = app.btn(bar, "Salva e attiva", lambda: self.save(True), "green", height=30, width=130)
+        self.b_act.pack(side="left", padx=8)
+        if project and app.is_auto(project):
+            app.btn(bar, "Disattiva per questo progetto", self.disable, height=30, width=190).pack(side="left")
+        if full:
+            app.btn(bar, "📋  Progetti con AI-Auto commit", app.show_auto_projects, height=30, width=220).pack(side="right")
+        self.draw()
+
+    def draw(self):
+        for w in self.grid_f.winfo_children():
+            w.destroy()
+        self.imgs.clear()
+        sz = self.size
+        for i, tool in enumerate(self.slots):
+            sel = tool in self.selected
+            slot = ctk.CTkFrame(self.grid_f, width=sz, height=sz + 34, corner_radius=18,
+                                fg_color=C["panel"], border_width=3 if sel else 1,
+                                border_color=C["blue"] if sel else C["border"])
+            slot.grid(row=0, column=i, padx=7, pady=6)
+            slot.pack_propagate(False)
+            if tool is None:
+                plus = ctk.CTkLabel(slot, text="+", font=("Segoe UI", int(sz * 0.5), "bold"), text_color=C["muted"])
+                plus.pack(expand=True)
+                for w in (slot, plus):
+                    w.bind("<Button-1>", lambda e: self.choose())
+                    w.bind("<Enter>", lambda e, s=slot: s.configure(border_color=C["blue"]))
+                    w.bind("<Leave>", lambda e, s=slot: s.configure(border_color=C["border"]))
+                    w.configure(cursor="hand2")
+                continue
+            img = ai_logo(tool, int(sz * 0.62))
+            self.imgs.append(img)
+            lg = ctk.CTkLabel(slot, text="", image=img)
+            lg.pack(pady=(int(sz * 0.12), 4))
+            nm = ctk.CTkLabel(slot, text=AI_TOOLS[tool]["name"], font=("Segoe UI", 13, "bold"))
+            nm.pack()
+            for w in (slot, lg, nm):
+                w.bind("<Button-1>", lambda e, t=tool: self.toggle(t))
+                w.configure(cursor="hand2")
+            if sel:
+                badge = ctk.CTkFrame(slot, width=24, height=24, corner_radius=12, fg_color=C["blue"])
+                badge.pack_propagate(False)
+                ctk.CTkLabel(badge, text="✓", text_color="#fff", font=("Segoe UI", 13, "bold"), width=1).pack(expand=True)
+                badge.place(x=8, y=8)
+            ctk.CTkButton(slot, text="🗑", width=28, height=28, fg_color="transparent", hover_color="#3d1f24",
+                          text_color=C["red"], font=("Segoe UI Emoji", 14),
+                          command=lambda t=tool: self.remove(t)).place(relx=1, x=-6, y=6, anchor="ne")
+        self.refresh_state()
+
+    def refresh_state(self):
+        ok = bool(self.selected)
+        st = "normal" if ok else "disabled"
+        self.b_save.configure(state=st)
+        self.b_act.configure(state=st)
+        if ok:
+            names = ", ".join(AI_TOOLS[t]["name"] for t in self.slots if t in self.selected)
+            self.hint.configure(text=f"Commit automatico quando finisce di lavorare: {names}", text_color=C["muted"])
+        elif any(self.slots):
+            self.hint.configure(text="Tocca una box per selezionare l'IA: serve almeno una scelta.", text_color=C["red"])
+        else:
+            self.hint.configure(text="Premi + per aggiungere un'IA, poi selezionala.", text_color=C["red"])
+
+    def toggle(self, tool):
+        self.selected.symmetric_difference_update({tool})
+        self.draw()
+
+    def remove(self, tool):
+        self.slots[self.slots.index(tool)] = None
+        self.selected.discard(tool)
+        self.draw()
+
+    def choose(self):
+        free = [t for t in AI_TOOLS if t not in self.slots]
+        d = ctk.CTkToplevel(self)
+        d.title("Aggiungi un'IA")
+        d.configure(fg_color=C["bg"])
+        d.transient(self.winfo_toplevel())
+        d.resizable(False, False)
+        d.after(200, d.focus)
+        ctk.CTkLabel(d, text="Scegli l'IA da aggiungere", font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=20, pady=(16, 8))
+        row = ctk.CTkFrame(d, fg_color="transparent")
+        row.pack(padx=14, pady=(0, 6))
+        keep = []
+        if not free:
+            ctk.CTkLabel(row, text="Hai già aggiunto tutte le IA disponibili.", text_color=C["muted"]).pack(padx=20, pady=20)
+        for tool in free:
+            card = ctk.CTkFrame(row, width=130, height=160, corner_radius=16, fg_color=C["panel"],
+                                border_color=C["border"], border_width=1)
+            card.pack(side="left", padx=6, pady=6)
+            card.pack_propagate(False)
+            img = ai_logo(tool, 84)
+            keep.append(img)
+            lg = ctk.CTkLabel(card, text="", image=img)
+            lg.pack(pady=(14, 6))
+            nm = ctk.CTkLabel(card, text=AI_TOOLS[tool]["name"], font=("Segoe UI", 13, "bold"))
+            nm.pack()
+            for w in (card, lg, nm):
+                w.bind("<Button-1>", lambda e, t=tool, dd=d: self.add(t, dd))
+                w.bind("<Enter>", lambda e, c=card: c.configure(border_color=C["blue"]))
+                w.bind("<Leave>", lambda e, c=card: c.configure(border_color=C["border"]))
+                w.configure(cursor="hand2")
+        ctk.CTkLabel(d, text="Altre IA arriveranno quando avranno un modo affidabile di avvisare a fine lavoro.",
+                     text_color=C["muted"], font=("Segoe UI", 11)).pack(padx=20, pady=(0, 14))
+        d._keep = keep
+
+    def add(self, tool, dialog):
+        if None in self.slots:
+            self.slots[self.slots.index(None)] = tool
+        dialog.destroy()
+        self.draw()
+
+    def save(self, activate):
+        app = self.app
+        d = app.ai_cfg()
+        d["slots"] = self.slots
+        d["selected"] = [t for t in self.slots if t in self.selected]
+        if activate:
+            d["active"] = True
+            install_tool_hooks(d["selected"], app.log)
+            if self.project:
+                lst = [x for x in app.cfg.d.setdefault("autopush", []) if app.pkey(x) != app.pkey(self.project)]
+                lst.append(os.path.normpath(self.project))
+                app.cfg.d["autopush"] = lst
+        app.cfg.save()
+        if getattr(app, "path", None) and self.project and app.pkey(app.path) == app.pkey(self.project):
+            app.v_auto.set(app.is_auto(self.project))
+        app.refresh_recent()
+        app.update_auto_status()
+        names = ", ".join(AI_TOOLS[t]["name"] for t in d["selected"])
+        if activate:
+            n = len(app.cfg.d.get("autopush", []))
+            app.log(f"🤖 AI-Auto commit ATTIVO ({names}) su {n} progett{'o' if n == 1 else 'i'}.")
+            if not n:
+                self.hint.configure(text="Attivo, ma nessun progetto nell'elenco: aggiungili dal menu ⋯ o da "
+                                         "«Progetti con AI-Auto commit».", text_color=C["muted"])
+        else:
+            app.log(f"💾 Preferenze AI-Auto commit salvate ({names}).")
+        if self.on_done:
+            self.on_done()
+
+    def disable(self):
+        self.app.set_listed(self.project, False)
+        self.app.log(f"⏸ AI-Auto commit disattivato per «{self.app.pname(self.project)}».")
+        if self.on_done:
+            self.on_done()
 
 
 class App(ctk.CTk, TkinterDnD.DnDWrapper):
@@ -1161,7 +1372,6 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.states = {}
         self._refreshing = False
         self.committing = set()
-        self._auto_tried = {}
         self.page = 'home'
         self.repos = []
         self.remote = ""
@@ -1188,6 +1398,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.refresh_recent()
         self.tick()
         self.after(45000, self.light)
+        ai = self.cfg.d.get("ai_auto")
+        if ai:                                           # ad ogni sessione l'attivazione va confermata
+            ai["active"] = False
+            self.cfg.save()
+            self.update_auto_status()
+            if ai.get("selected"):
+                self.after(1300, lambda: self.open_ai_auto(startup=True))
         if not self.cfg.token:
             self.after(900, self.token_dialog)
 
@@ -1229,6 +1446,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.grid_rowconfigure(1, weight=1)
         self.build_topbar()
         self.build_home()
+        self.build_auto_page()
         self.edit_page = ctk.CTkFrame(self, fg_color="transparent")
         self.edit_page.grid_columnconfigure(1, weight=1)
         self.edit_page.grid_rowconfigure(0, weight=1)
@@ -1346,7 +1564,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         ctk.CTkCheckBox(k, text="Push su GitHub", variable=self.v_push, fg_color=C["blue"]).grid(
             row=2, column=2, padx=8)
         self.v_auto = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(k, text="Auto-push quando Claude Code finisce", variable=self.v_auto,
+        ctk.CTkCheckBox(k, text="AI-Auto commit", variable=self.v_auto,
                         command=self.toggle_auto, fg_color=C["green"]).grid(row=2, column=3, padx=(8, 14))
 
         self.v_org = ctk.BooleanVar(value=self.cfg.d.get("organize", True))
@@ -1448,7 +1666,6 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                     self.api_enrich(paths, snaps)
                 self.states = snaps
                 self.ui(self.refresh_recent)
-                self.ui(self.auto_watch)
             except Exception:
                 LOG.warning("refresh_states fallito", exc_info=True)
             finally:
@@ -1518,8 +1735,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         bar = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0, border_color=C["border"], border_width=1)
         bar.grid(row=0, column=0, sticky="ew")
         self.nav = {}
-        for key, text in (("home", "🏠  Home"), ("edit", "✎  Modifica")):
-            b = self.btn(bar, text, lambda k=key: self.show_page(k), height=30, width=104)
+        for key, text in (("home", "🏠  Home"), ("edit", "✎  Modifica"), ("auto", "🤖  AI-Auto commit")):
+            b = self.btn(bar, text, lambda k=key: self.show_page(k), height=30, width=104 if key != "auto" else 150)
             b.pack(side="left", padx=(12 if key == "home" else 4, 0), pady=7)
             self.nav[key] = b
         self.bell_btn = self.btn(bar, "🔔", lambda: self.show_notifications(), height=30, width=44)
@@ -1552,7 +1769,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.page = key
         self.home_page.grid_remove()
         self.edit_page.grid_remove()
-        (self.home_page if key == "home" else self.edit_page).grid(row=1, column=0, sticky="nsew")
+        self.auto_page.grid_remove()
+        {"home": self.home_page, "edit": self.edit_page, "auto": self.auto_page}[key].grid(row=1, column=0, sticky="nsew")
         for k, b in self.nav.items():
             b.configure(fg_color=C["blue"] if k == key else "#21262d", text_color="#fff" if k == key else C["text"])
         self.refresh_recent()
@@ -1561,8 +1779,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         """Ridisegna l'elenco (colonna Modifica) e le box della Home, con lo stesso ordine."""
         paths = self.ordered()
         sig = (self.page, tuple((p, self.is_pinned(p), self.is_muted(p), self.unread(p), self.pname(p),
-                                 json.dumps({k: v for k, v in self.st(p).items() if k != 'quiet'}, sort_keys=True), self.pkey(p) in self.committing,
-                                 self.is_auto(p),
+                                 json.dumps(self.st(p), sort_keys=True), self.pkey(p) in self.committing,
+                                 self.is_armed(p),
                                  self.tile_color(p)) for p in paths), self.home_page.winfo_width() // 330)
         if sig == getattr(self, "_sig", None):
             return
@@ -1654,7 +1872,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             chip = f"● {st.get('changes', 0)} file da salvare" + (f" · {st['ahead']} da inviare" if st.get("ahead") else "")
         else:
             chip = "● tutto salvato"
-        chip += "  ·  🤖 auto" if self.is_auto(p) else ""
+        chip += "  ·  🤖 AI-Auto commit" if self.is_armed(p) else ""
         ctk.CTkLabel(info, text=chip, text_color="#fff", font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
         if can_commit(st):
             self.commit_button(t, p, height=32).pack(side="bottom", fill="x", padx=14, pady=(0, 14))
@@ -1810,7 +2028,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         top.focus_force()
 
     def project_menu(self, p, widget):
-        auto = self.is_auto(p)
+        auto = self.is_armed(p)
         self.popup_menu(widget, self.pname(p), [
             ("▶", "Apri programmi", lambda: self.open_project(p)),
             ("✎", "Modifica", lambda: self.edit_project(p)),
@@ -1820,7 +2038,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             ("📌", "Togli dai fissati" if self.is_pinned(p) else "Fissa in alto", lambda: self.toggle_list("pinned", p)),
             ("🔔" if self.is_muted(p) else "🔕", "Attiva notifiche" if self.is_muted(p) else "Disattiva notifiche",
              lambda: self.toggle_list("muted", p)),
-            ("🤖", "Disattiva auto-commit" if auto else "Attiva auto-commit", lambda: self.set_auto(p, not auto)),
+            ("🤖", "AI-Auto commit" + ("  ·  attivo" if auto else ""), lambda: self.open_ai_auto(p)),
             ("🎨", "Cambia colore", lambda: self.next_color(p)),
             ("⟳", "Sincronizza da GitHub", lambda: self.sync_project(p)),
             None,
@@ -2152,57 +2370,101 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         poll()
 
     def is_auto(self, p):
+        """Il progetto e' nell'elenco dell'AI-Auto commit."""
         return self.pkey(p) in [self.pkey(x) for x in self.cfg.d.get("autopush", [])]
 
-    def set_auto(self, p, on):
+    def ai_cfg(self):
+        return self.cfg.d.setdefault("ai_auto", {"slots": [None] * 4, "selected": [], "active": False})
+
+    def is_armed(self, p):
+        """Nell'elenco E automazione attivata in questa sessione."""
+        return self.is_auto(p) and bool(self.ai_cfg().get("active"))
+
+    def set_listed(self, p, on):
         key = self.pkey(p)
         lst = [x for x in self.cfg.d.setdefault("autopush", []) if self.pkey(x) != key]
         if on:
             lst.append(os.path.normpath(p))
         self.cfg.d["autopush"] = lst
         self.cfg.save()
-        extra = ""
-        if on and not hook_installed():
-            set_hook(True)
-            extra = "\n\nHo installato anche l'hook di Claude Code (~/.claude/settings.json)."
-        name = self.pname(p)
-        if on:
-            messagebox.showinfo("GitQuick", f"✅ Auto-commit ATTIVO per «{name}»\n\n"
-                                "• Claude Code: commit + push alla fine di ogni risposta.\n"
-                                "• Qualsiasi altra IA (Codex, DeepSeek, Gemini…): commit + push dopo 90 secondi senza "
-                                "modifiche ai file, finché GitQuick è aperto.\n\n"
-                                "Non serve fare altro. Puoi spegnerlo quando vuoi, anche mentre l'IA lavora."
-                                "\nSe il progetto non è ancora su GitHub, il commit parte appena lo pubblichi." + extra)
-        else:
-            messagebox.showinfo("GitQuick", f"⏸ Auto-commit DISATTIVATO per «{name}»")
         if getattr(self, "path", None) and self.pkey(self.path) == key:
             self.v_auto.set(on)
-        self.log(f"🤖 Auto-commit {'attivo' if on else 'disattivato'}: {name}")
         self.refresh_recent()
+        self.update_auto_status()
 
-    def toggle_auto(self):  # casella in Modifica
+    def toggle_auto(self):  # casella in Modifica: apre il pannello AI-Auto commit
         if not self.path:
             self.v_auto.set(False)
             messagebox.showinfo("GitQuick", "Prima scegli una cartella.")
             return
-        self.set_auto(self.path, self.v_auto.get())
+        self.v_auto.set(self.is_auto(self.path))
+        self.open_ai_auto(self.path)
 
-    def auto_watch(self):
-        """IA qualsiasi: se un progetto con auto-commit ha modifiche ferme da 90 s, fa commit + push."""
-        if self.busy or not self.cfg.token:
-            return
-        for p in self.cfg.d["recent"]:
-            k = self.pkey(p)
-            st = self.states.get(k, {})
-            if not (self.is_auto(p) and can_commit(st)) or k in self.committing:
-                continue
-            sig = (st.get("changes"), st.get("ahead"), st.get("last"))
-            if st.get("quiet", 0) < 90 or self._auto_tried.get(k) == sig:
-                continue
-            self._auto_tried[k] = sig                   # se fallisce non riprovo all'infinito sulla stessa situazione
-            self.log(f"🤖 «{self.pname(p)}»: modifiche ferme da 90 s, faccio commit automatico")
-            self.quick_commit(p)
-            break
+    def open_ai_auto(self, project=None, startup=False):
+        """Popup con le preferenze AI-Auto commit (la pagina intera e' nella barra in alto)."""
+        d = ctk.CTkToplevel(self)
+        d.title("AI-Auto commit")
+        d.configure(fg_color=C["bg"])
+        d.transient(self)
+        d.resizable(False, False)
+        d.after(200, d.focus)
+        if startup:
+            title = "Attivare l'AI-Auto commit per questa sessione?"
+        elif project:
+            title = f"AI-Auto commit · {self.pname(project)}"
+        else:
+            title = "AI-Auto commit"
+        ctk.CTkLabel(d, text=title, font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=22, pady=(18, 0))
+        AIAutoPanel(d, self, project=project, on_done=d.destroy, size=124).pack(padx=18, pady=(4, 16))
+        self.update_idletasks()
+        d.geometry(f"+{self.winfo_rootx() + max(20, (self.winfo_width() - 640) // 2)}+{self.winfo_rooty() + 90}")
+
+    def update_auto_status(self):
+        if hasattr(self, "auto_status"):
+            n = len(self.cfg.d.get("autopush", []))
+            on = bool(self.ai_cfg().get("active"))
+            self.auto_status.configure(
+                text=("● ATTIVO in questa sessione" if on else "○ In pausa: premi «Salva e attiva»") + f"   ·   {n} progett{'o' if n == 1 else 'i'} nell'elenco",
+                text_color=C["green_h"] if on else C["muted"])
+
+    def build_auto_page(self):
+        self.auto_page = ctk.CTkFrame(self, fg_color="transparent")
+        head = ctk.CTkFrame(self.auto_page, fg_color="transparent")
+        head.pack(fill="x", padx=22, pady=(18, 0))
+        ctk.CTkLabel(head, text="AI-Auto commit", font=("Segoe UI", 24, "bold")).pack(side="left")
+        ctk.CTkLabel(head, text="", image=self.logo(40)).pack(side="left", padx=(10, 0))
+        ctk.CTkLabel(self.auto_page, text="Quando una delle IA scelte finisce di lavorare, GitQuick fa commit e push "
+                                          "in automatico (messaggio scritto dall'IA).",
+                     text_color=C["muted"], anchor="w").pack(fill="x", padx=24, pady=(2, 6))
+        self.auto_status = ctk.CTkLabel(self.auto_page, text="", anchor="w", font=("Segoe UI", 12, "bold"))
+        self.auto_status.pack(fill="x", padx=24, pady=(0, 10))
+        card = self.card(self.auto_page)
+        card.pack(padx=22, anchor="w")
+        AIAutoPanel(card, self, full=True, size=160).pack(padx=18, pady=16)
+        self.update_auto_status()
+
+    def show_auto_projects(self):
+        d = ctk.CTkToplevel(self)
+        d.title("Progetti con AI-Auto commit")
+        d.geometry("500x460")
+        d.configure(fg_color=C["bg"])
+        d.transient(self)
+        d.after(200, d.focus)
+        ctk.CTkLabel(d, text="Progetti con AI-Auto commit", font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
+        ctk.CTkLabel(d, text="Attiva o disattiva il progetto con l'interruttore.", text_color=C["muted"]
+                     ).pack(anchor="w", padx=20)
+        lst = ctk.CTkScrollableFrame(d, fg_color=C["panel"], border_color=C["border"], border_width=1)
+        lst.pack(fill="both", expand=True, padx=14, pady=12)
+        paths = [p for p in self.cfg.d["recent"] if os.path.isdir(p)]
+        if not paths:
+            ctk.CTkLabel(lst, text="Nessun progetto.", text_color=C["muted"]).pack(pady=40)
+        for p in paths:
+            row = ctk.CTkFrame(lst, fg_color="transparent")
+            row.pack(fill="x", pady=3, padx=6)
+            ctk.CTkLabel(row, text=self.pname(p), anchor="w").pack(side="left", fill="x", expand=True)
+            v = ctk.BooleanVar(value=self.is_auto(p))
+            ctk.CTkSwitch(row, text="", variable=v, width=44, progress_color=C["green"],
+                          command=lambda p=p, v=v: self.set_listed(p, v.get())).pack(side="right")
 
     def open_project(self, p):
         self.set_folder(p)

@@ -18,6 +18,8 @@ Commit, push e creazione di repository GitHub in un click, con stile GitHub Desk
 
 - **Home** con una box colorata per progetto (ultimo commit, data creazione, notifiche), pulsante **Commit** verde automatico (IA) per i progetti con modifiche, progetti fissabili, notifiche dei commit fatti da altri (campanella rossa), aggiornamento con ⟳. Nella pagina Modifica le caselle si allargano trascinando il bordo inferiore.
 
+- **AI-Auto commit** (pagina nella barra in alto o popup dal menu ⋯): scegli le IA (per ora Claude Code) per cui fare commit e push automatici quando finiscono di lavorare. L'attivazione va confermata a ogni apertura di GitQuick; l'hook agisce solo se è attiva.
+
 ## Requisiti
 Windows, Git installato. Per ricompilare: Python 3 con `customtkinter tkinterdnd2 requests pyinstaller pywin32 pillow`.
 
@@ -40,4 +42,5 @@ Impostazioni, token e chiavi sono in `%APPDATA%\GitQuick` (cifrati con Windows),
 - L'installatore (`GitQuick_Installa_*.exe`) rileva se GitQuick è già installato e propone **Aggiorna**, **Reinstalla** o **Disinstalla**.
 - Aggiornando, impostazioni, token e chiavi restano; il vecchio sorgente va in `sorgente_precedente`.
 - Disinstallando, può salvare token e chiavi in **`Token Api Key.txt`** sul desktop (in chiaro: cancellalo dopo averli messi al sicuro).
+
 
