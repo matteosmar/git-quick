@@ -159,6 +159,8 @@ class Config:
             self.d.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
         except Exception:
             pass
+        for k, v in (("pinned", []), ("muted", []), ("names", {}), ("colors", {}), ("notif", {})):
+            self.d.setdefault(k, v)
         if "ai_set" not in self.d:  # prima c'erano i campi a mano: se c'è una chiave, l'IA è già impostata
             self.d["ai_set"] = bool(self.d.get("api_key")) and self.d.get("provider") in PROVIDERS
         if "proj_progs" not in self.d:  # migrazione dalla vecchia impostazione globale
@@ -217,9 +219,9 @@ def is_repo(p):
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
-def gh(method, path, token, **kw):
+def gh(method, path, token, extra=None, **kw):
     h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-         "X-GitHub-Api-Version": "2022-11-28"}
+         "X-GitHub-Api-Version": "2022-11-28", **(extra or {})}
     t0 = time.time()
     try:
         resp = requests.request(method, GH_API + path, headers=h, timeout=30, **kw)
@@ -935,7 +937,7 @@ def publish_installers(token, remote, root, files, log):
         log(f"→ installatore pubblicato: {rel['html_url']}")
 
 
-def headless_push(cfg, root):
+def headless_push(cfg, root, organize=False, force_ai=False, log=lambda m: None, publish=True):
     """Commit + pull --rebase + push senza interfaccia. Non crea mai repository."""
     tok = cfg.token
     if not tok:
@@ -953,6 +955,12 @@ def headless_push(cfg, root):
     if (Path(root) / ".env").exists() and git(root, "check-ignore", ".env", check=False) == "":
         with open(gi, "a", encoding="utf-8") as f:
             f.write("\n.env\n")
+    installers = []
+    if organize:
+        installers = organize_project(root, log)
+        if installers and (not gi.exists() or "releases/" not in gi.read_text(encoding="utf-8", errors="ignore")):
+            with open(gi, "a", encoding="utf-8") as f:
+                f.write("\n# Installatori: vanno nelle Release di GitHub, non nella storia di git\nreleases/\n")
     git(root, "add", "-A")
     staged = git(root, "diff", "--cached", "--name-only").splitlines()
     big = [f for f in staged if os.path.exists(os.path.join(root, f))
@@ -963,12 +971,13 @@ def headless_push(cfg, root):
     summary = ""
     if staged:
         body = ""
-        if cfg.d.get("ai") and ai_configured(cfg):
+        if (force_ai or cfg.d.get("ai")) and ai_configured(cfg):
             try:
                 summary, _, body = ai_commit(cfg, root).partition("\n")
             except Exception:
                 summary = ""
-        summary = summary.strip() or f"Claude Code: aggiorna {len(staged)} file"
+        summary = summary.strip()[:72] or (local_commit_message(root, cfg.d.get("lang")) if force_ai
+                                            else f"Claude Code: aggiorna {len(staged)} file")
         git(root, "commit", "-m", summary, *(["-m", body.strip()] if body.strip() else []))
     else:
         ahead = git(root, "rev-list", "--count", "@{u}..HEAD", check=False)
@@ -983,21 +992,42 @@ def headless_push(cfg, root):
             git(root, "rebase", "--abort", check=False)
             raise GitError("Conflitto con il remoto: commit salvato in locale, push non fatto. " + str(ex)[:120])
     git(root, "push", "-u", "origin", "HEAD", token=tok)
+    if installers and publish:
+        try:
+            publish_installers(tok, git(root, "remote", "get-url", "origin"), root, installers, log)
+        except Exception as ex:
+            log(f"⚠ Installatore non pubblicato: {simple_error(ex)}")
     return f"{Path(root).name}: {summary}"
 
 
 def run_hook():
+    """Fine lavoro di un'IA (Claude Code: hook Stop; Codex: notify): commit + push dei progetti con auto-commit attivo.
+    La sessione puo' partire anche da una cartella che non e' un repository (es. GESTIONALE): si considerano tutti i
+    progetti attivi dentro (o sopra) la cartella di lavoro. L'elenco e' riletto a ogni esecuzione, quindi
+    attivare/disattivare l'opzione vale subito, anche mentre l'IA sta ancora lavorando."""
     cfg = Config()
+    cwd = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    if len(sys.argv) > 2 and sys.argv[-1].startswith("{"):     # Codex passa un JSON come ultimo argomento
+        try:
+            cwd = json.loads(sys.argv[-1]).get("cwd") or cwd
+        except Exception:
+            pass
+    norm = lambda x: os.path.normcase(os.path.normpath(x))
+    enabled = {norm(x): os.path.normpath(x) for x in cfg.d.get("autopush", [])}
+    c = norm(cwd)
+    targets = {}
     try:
-        root = os.path.normpath(git(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(),
-                                    "rev-parse", "--show-toplevel"))
+        top = os.path.normpath(git(cwd, "rev-parse", "--show-toplevel"))
+        if norm(top) in enabled:
+            targets[norm(top)] = enabled[norm(top)]
     except Exception:
+        pass
+    for k, v in enabled.items():
+        if k == c or k.startswith(c + os.sep) or c.startswith(k + os.sep):
+            targets[k] = v
+    if not targets:
+        LOG.debug("Hook: nessun progetto con auto-commit attivo in %s, esco", cwd)
         return
-    enabled = [os.path.normcase(os.path.normpath(x)) for x in cfg.d.get("autopush", [])]
-    if os.path.normcase(root) not in enabled:
-        LOG.debug("Hook: %s non ha l'auto-push attivo, esco", root)
-        return
-    LOG.info("Hook: avvio auto-push per %s", root)
     APP_DIR.mkdir(parents=True, exist_ok=True)
     try:  # evita esecuzioni parallele (lock vecchio di 5 minuti = ignorato)
         if LOCK_FILE.exists() and time.time() - LOCK_FILE.stat().st_mtime < 300:
@@ -1006,12 +1036,18 @@ def run_hook():
     except OSError:
         return
     try:
-        msg = headless_push(cfg, root)
-        LOG.info("Hook: esito = %s", msg)
-        if msg:
-            toast("GitQuick · push eseguito", msg)
-    except Exception as ex:
-        toast("GitQuick · push NON riuscito", simple_error(ex))
+        for root in targets.values():
+            if not can_commit(project_snapshot(root)):
+                continue
+            LOG.info("Hook: auto-commit per %s", root)
+            try:
+                msg = headless_push(cfg, root, organize=cfg.d.get("organize", True), force_ai=True,
+                                    log=lambda m: LOG.info("Hook> %s", m), publish=False)
+                LOG.info("Hook: esito = %s", msg)
+                if msg:
+                    toast("GitQuick · commit eseguito", msg)
+            except Exception as ex:
+                toast("GitQuick · commit NON riuscito", f"{Path(root).name}: {simple_error(ex)}")
     finally:
         try:
             LOCK_FILE.unlink()
@@ -1066,6 +1102,52 @@ def set_hook(enable):
     CLAUDE_SETTINGS.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+# ───────────────────────── stato dei progetti (Home) ─────────────────────────
+TILE_COLORS = ["#6c5ce7", "#e8505b", "#d98a0b", "#14a37f", "#2f8fe0", "#d1479a", "#5a6785", "#6fa82a"]
+
+
+def fmt_date(iso):
+    try:
+        return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        return "—"
+
+
+def project_snapshot(p):
+    """Stato locale di una cartella-progetto (solo comandi git, nessuna rete)."""
+    d = {"repo": False, "changes": 0, "ahead": 0, "last": "", "created": "", "remote": "", "full": "", "branch": ""}
+    try:
+        if not os.path.isdir(p) or not is_repo(p):
+            return d
+        d["repo"] = True
+        d["remote"] = git(p, "remote", "get-url", "origin", check=False)
+        m = re.search(r"github\.com[:/](.+?)/(.+?)(?:\.git)?$", d["remote"])
+        if m:
+            d["full"] = f"{m.group(1)}/{m.group(2)}"
+        d["branch"] = git(p, "branch", "--show-current", check=False)
+        lines = [l for l in git(p, "status", "--porcelain", "-uall", check=False).splitlines() if l.strip()]
+        d["changes"] = len(lines)
+        mt = 0
+        for l in lines[:300]:
+            try:
+                mt = max(mt, os.path.getmtime(os.path.join(p, re.sub(r"^\s*\S+\s+", "", l).split(" -> ")[-1].strip().strip('"'))))
+            except OSError:
+                pass
+        d["quiet"] = (time.time() - mt) if mt else 9999
+        a = git(p, "rev-list", "--count", "@{u}..HEAD", check=False)
+        d["ahead"] = int(a) if a.isdigit() else 0
+        d["last"] = git(p, "log", "-1", "--format=%cI", check=False)
+        first = git(p, "log", "--max-parents=0", "--format=%cI", check=False).splitlines()
+        d["created"] = first[-1] if first else ""
+    except Exception:
+        LOG.warning("snapshot fallito per %s", p, exc_info=True)
+    return d
+
+
+def can_commit(st):
+    return bool(st.get("repo") and st.get("remote") and (st.get("changes") or st.get("ahead")))
+
+
 class App(ctk.CTk, TkinterDnD.DnDWrapper):
     def __init__(self):
         super().__init__()
@@ -1076,6 +1158,11 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         AI_HOOKS["notify"] = lambda m: self.log(m)
         self.path = None
         self.user = None
+        self.states = {}
+        self._refreshing = False
+        self.committing = set()
+        self._auto_tried = {}
+        self.page = 'home'
         self.repos = []
         self.remote = ""
         self._warned = False
@@ -1100,11 +1187,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.geometry(f"1160x{h}+40+10")
         self.refresh_recent()
         self.tick()
+        self.after(45000, self.light)
         if not self.cfg.token:
             self.after(900, self.token_dialog)
 
     def tick(self):  # controlla account, scadenza e notifiche ogni 5 minuti
         threading.Thread(target=self.load_user, daemon=True).start()
+        self.refresh_states(api=True)
         self.after(300000, self.tick)
 
     # ---------- helpers ----------
@@ -1136,22 +1225,29 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
     # ---------- layout ----------
     def build(self):
-        self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.build_topbar()
+        self.build_home()
+        self.edit_page = ctk.CTkFrame(self, fg_color="transparent")
+        self.edit_page.grid_columnconfigure(1, weight=1)
+        self.edit_page.grid_rowconfigure(0, weight=1)
 
-        side = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0, width=240,
+        side = ctk.CTkFrame(self.edit_page, fg_color=C["panel"], corner_radius=0, width=240,
                             border_color=C["border"], border_width=1)
         side.grid(row=0, column=0, sticky="nsew")
         side.grid_propagate(False)
         side.grid_rowconfigure(2, weight=1)
         th = ctk.CTkFrame(side, fg_color="transparent")
-        th.grid(row=0, column=0, sticky="ew", padx=14, pady=(18, 2))
-        ctk.CTkLabel(th, text="  GitQuick", font=("Segoe UI", 20, "bold"),
-                     text_color=C["text"]).pack(side="left")
-        self.btn(th, "+ Nuovo", self.new_project, "green", width=74, height=28).pack(side="right")
-        ctk.CTkLabel(side, text="Commit & GitHub in un click", font=("Segoe UI", 11),
-                     text_color=C["muted"]).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 12))
-        self.recent_frame = ctk.CTkScrollableFrame(side, fg_color="transparent", label_text="Progetti · doppio clic per aprire",
+        th.grid(row=0, column=0, sticky="ew", padx=(12, 12), pady=(14, 4))
+        ctk.CTkLabel(th, text="GitQuick", font=("Segoe UI", 20, "bold"), text_color=C["text"]).pack(side="left")
+        self.logo_side = self.logo(34)
+        ctk.CTkLabel(th, text="", image=self.logo_side).pack(side="left", padx=(8, 0))
+        sub = ctk.CTkFrame(side, fg_color="transparent")
+        sub.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+        ctk.CTkLabel(sub, text="Doppio click per aprire", font=("Segoe UI", 11), text_color=C["muted"]).pack(side="left")
+        self.btn(sub, "+ Nuovo", self.new_project, "green", width=74, height=28).pack(side="right")
+        self.recent_frame = ctk.CTkScrollableFrame(side, fg_color="transparent", label_text="Progetti",
                                                    label_text_color=C["muted"], label_fg_color="transparent")
         self.recent_frame.grid(row=2, column=0, sticky="nsew", padx=6)
         self.account = ctk.CTkLabel(side, text="Non connesso", text_color=C["muted"], font=("Segoe UI", 11))
@@ -1164,13 +1260,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.btn(side, "🌐  GitHub · le mie repo", self.open_github).grid(
             row=6, column=0, sticky="ew", padx=12, pady=(8, 0))
         self.notif_btn = self.btn(side, "🔔  Notifiche",
-                                  lambda: webbrowser.open("https://github.com/notifications"))
+                                  lambda: self.show_notifications())
         self.notif_btn.grid(row=7, column=0, sticky="ew", padx=12, pady=(6, 0))
         self.btn(side, "⚙  Impostazioni", self.open_settings).grid(
             row=8, column=0, sticky="ew", padx=12, pady=(6, 14))
 
-        main = ctk.CTkFrame(self, fg_color="transparent")
-        main.grid(row=0, column=1, sticky="nsew", padx=14, pady=8)
+        main = ctk.CTkScrollableFrame(self.edit_page, fg_color="transparent")
+        main.grid(row=0, column=1, sticky="nsew", padx=(8, 8), pady=8)
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(6, weight=1)
 
@@ -1188,9 +1284,10 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.status_lbl.grid(row=1, column=0, sticky="ew", pady=(2, 2))
 
         # modifiche
-        self.changes = ctk.CTkTextbox(main, height=76, fg_color=C["panel"], border_color=C["border"],
-                                      border_width=1, text_color=C["text"], font=("Consolas", 12))
-        self.changes.grid(row=2, column=0, sticky="ew")
+        cbox, self.changes = self.with_grip(main, lambda b: ctk.CTkTextbox(
+            b, height=76, fg_color=C["panel"], border_color=C["border"], border_width=1,
+            text_color=C["text"], font=("Consolas", 12)))
+        cbox.grid(row=2, column=0, sticky="ew")
         self.changes.configure(state="disabled")
 
         # repository
@@ -1264,11 +1361,13 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                 font=("Segoe UI", 14, "bold"))
         self.run_btn.grid(row=0, column=2)
 
-        self.logbox = ctk.CTkTextbox(main, height=50, fg_color=C["panel"], border_color=C["border"], border_width=1,
-                                     font=("Consolas", 12), text_color=C["muted"])
-        self.logbox.grid(row=6, column=0, sticky="nsew")
+        lbox, self.logbox = self.with_grip(main, lambda b: ctk.CTkTextbox(
+            b, height=110, fg_color=C["panel"], border_color=C["border"], border_width=1,
+            font=("Consolas", 12), text_color=C["muted"]))
+        lbox.grid(row=6, column=0, sticky="nsew")
         self.logbox.configure(state="disabled")
         self.log("Pronto. Trascina una cartella nella finestra per iniziare.")
+        self.show_page("home")
 
     # ---------- eventi ----------
     def on_mode(self, v):
@@ -1290,16 +1389,216 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if p:
             self.set_folder(p)
 
+    # ---------- stato, ordine, notifiche ----------
+    def logo(self, size):
+        try:
+            from PIL import Image
+            ico = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "assets" / "icon.png"
+            im = Image.open(ico).convert("RGBA")
+            return ctk.CTkImage(light_image=im, dark_image=im, size=(size, size))
+        except Exception:
+            return None
+
+    pkey = staticmethod(lambda p: os.path.normcase(os.path.normpath(p)))
+
+    def st(self, p):
+        return self.states.get(self.pkey(p), {})
+
+    def pname(self, p):
+        return self.cfg.d["names"].get(self.pkey(p)) or Path(p).name or p
+
+    def is_pinned(self, p):
+        return self.pkey(p) in self.cfg.d["pinned"]
+
+    def is_muted(self, p):
+        return self.pkey(p) in self.cfg.d["muted"]
+
+    def ordered(self):
+        """Fissati in alto, poi quelli con modifiche da salvare, poi gli altri (stesso ordine in Home e Modifica)."""
+        paths = [p for p in self.cfg.d["recent"] if os.path.isdir(p)]
+        return sorted(paths, key=lambda p: (0 if self.is_pinned(p) else 1, 0 if can_commit(self.st(p)) else 1))
+
+    def unread(self, p=None):
+        if p is not None:
+            return 0 if self.is_muted(p) else sum(1 for i in self.cfg.d["notif"].get(self.pkey(p), {}).get("items", [])
+                                                  if not i.get("read"))
+        return sum(self.unread(x) for x in self.cfg.d["recent"] if os.path.isdir(x))
+
+    def tile_color(self, p):
+        k = self.pkey(p)
+        return self.cfg.d["colors"].get(k) or TILE_COLORS[sum(map(ord, k)) % len(TILE_COLORS)]
+
+    def refresh_states(self, api=False):
+        """Rilegge lo stato dei progetti (e con api=True anche GitHub: data creazione e notifiche)."""
+        if self._refreshing:
+            return
+        self._refreshing = True
+        self.ui(self.refresh_btn.configure, text="…")
+
+        def w():
+            try:
+                paths = [p for p in self.cfg.d["recent"] if os.path.isdir(p)]
+                snaps = {}
+                for p in paths:
+                    k = self.pkey(p)
+                    sn = project_snapshot(p)
+                    sn["created_api"] = self.states.get(k, {}).get("created_api", "")
+                    snaps[k] = sn
+                if api and self.cfg.token:
+                    self.api_enrich(paths, snaps)
+                self.states = snaps
+                self.ui(self.refresh_recent)
+                self.ui(self.auto_watch)
+            except Exception:
+                LOG.warning("refresh_states fallito", exc_info=True)
+            finally:
+                self._refreshing = False
+                self.ui(self.refresh_btn.configure, text="⟳")
+        threading.Thread(target=w, daemon=True).start()
+
+    def api_enrich(self, paths, snaps):
+        tok = self.cfg.token
+        me = (self.user or {}).get("login")
+        if not me:
+            r = gh("GET", "/user", tok)
+            me = r.json().get("login") if r.status_code == 200 else None
+        changed = False
+        for p in paths:
+            k = self.pkey(p)
+            full = snaps[k].get("full")
+            if not full:
+                continue
+            try:
+                if not snaps[k].get("created_api"):        # la data di creazione non cambia: una volta sola
+                    r = gh("GET", f"/repos/{full}", tok)
+                    if r.status_code == 200:
+                        snaps[k]["created_api"] = r.json().get("created_at", "")
+                if k in self.cfg.d["muted"]:
+                    continue
+                n = self.cfg.d["notif"].setdefault(k, {"known": None, "items": []})
+                r = gh("GET", f"/repos/{full}/commits?per_page=20", tok,
+                       extra={"If-None-Match": n["etag"]} if n.get("etag") and n.get("known") is not None else None)
+                if r.status_code != 200:                   # 304 = nessuna novità (e non conta nel limite)
+                    continue
+                if r.headers.get("ETag"):
+                    n["etag"] = r.headers["ETag"]
+                    changed = True
+                commits = r.json()
+                if n["known"] is None:                 # prima volta: ciò che c'è già non è una novità
+                    n["known"] = [c["sha"] for c in commits]
+                    changed = True
+                    continue
+                for c in reversed(commits):
+                    if c["sha"] in n["known"]:
+                        continue
+                    n["known"].append(c["sha"])
+                    login = (c.get("author") or {}).get("login")
+                    changed = True
+                    if me and login == me:
+                        continue
+                    msg = (c["commit"]["message"] or "").splitlines()[0][:120]
+                    n["items"].insert(0, {"sha": c["sha"], "msg": msg, "url": c["html_url"], "read": False,
+                                          "author": login or c["commit"]["author"]["name"],
+                                          "date": c["commit"]["author"]["date"], "repo": full})
+                n["known"] = n["known"][-200:]
+                n["items"] = n["items"][:60]
+            except Exception:
+                LOG.warning("api_enrich fallito per %s", full, exc_info=True)
+        if changed:
+            self.cfg.save()
+
+    def light(self):
+        """Ogni 45 s: rilegge solo lo stato locale (modifiche da salvare) senza toccare la rete."""
+        if not self.busy and not self.committing:
+            self.refresh_states(api=False)
+        self.after(45000, self.light)
+
+    # ---------- barra in alto, Home, disegno dei progetti ----------
+    def build_topbar(self):
+        bar = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0, border_color=C["border"], border_width=1)
+        bar.grid(row=0, column=0, sticky="ew")
+        self.nav = {}
+        for key, text in (("home", "🏠  Home"), ("edit", "✎  Modifica")):
+            b = self.btn(bar, text, lambda k=key: self.show_page(k), height=30, width=104)
+            b.pack(side="left", padx=(12 if key == "home" else 4, 0), pady=7)
+            self.nav[key] = b
+        self.bell_btn = self.btn(bar, "🔔", lambda: self.show_notifications(), height=30, width=44)
+        self.bell_btn.pack(side="right", padx=(4, 12), pady=7)
+        self.refresh_btn = self.btn(bar, "⟳", lambda: self.refresh_states(api=True), height=30, width=36)
+        self.refresh_btn.pack(side="right", padx=4, pady=7)
+        ctk.CTkLabel(bar, text="aggiorna", text_color=C["muted"], font=("Segoe UI", 10)).pack(side="right")
+
+    def build_home(self):
+        self.home_page = ctk.CTkFrame(self, fg_color="transparent")
+        head = ctk.CTkFrame(self.home_page, fg_color="transparent")
+        head.pack(fill="x", padx=22, pady=(16, 4))
+        ctk.CTkLabel(head, text="GitQuick", font=("Segoe UI", 24, "bold"), text_color=C["text"]).pack(side="left")
+        self.logo_home = self.logo(40)
+        ctk.CTkLabel(head, text="", image=self.logo_home).pack(side="left", padx=(10, 0))
+        self.btn(head, "+ Nuovo", self.new_project, "green", width=90, height=34).pack(side="right")
+        self.home_sub = ctk.CTkLabel(self.home_page, text="", text_color=C["muted"], anchor="w")
+        self.home_sub.pack(fill="x", padx=24)
+        self.home_sf = ctk.CTkScrollableFrame(self.home_page, fg_color="transparent")
+        self.home_sf.pack(fill="both", expand=True, padx=14, pady=(6, 10))
+        self._home_cols = 0
+        self.home_page.bind("<Configure>", lambda e: self._home_resized())
+
+    def _home_resized(self):
+        cols = max(1, (self.home_page.winfo_width() - 60) // 330)
+        if cols != self._home_cols and self.page == "home":
+            self.refresh_recent()
+
+    def show_page(self, key):
+        self.page = key
+        self.home_page.grid_remove()
+        self.edit_page.grid_remove()
+        (self.home_page if key == "home" else self.edit_page).grid(row=1, column=0, sticky="nsew")
+        for k, b in self.nav.items():
+            b.configure(fg_color=C["blue"] if k == key else "#21262d", text_color="#fff" if k == key else C["text"])
+        self.refresh_recent()
+
     def refresh_recent(self):
+        """Ridisegna l'elenco (colonna Modifica) e le box della Home, con lo stesso ordine."""
+        paths = self.ordered()
+        sig = (self.page, tuple((p, self.is_pinned(p), self.is_muted(p), self.unread(p), self.pname(p),
+                                 json.dumps({k: v for k, v in self.st(p).items() if k != 'quiet'}, sort_keys=True), self.pkey(p) in self.committing,
+                                 self.is_auto(p),
+                                 self.tile_color(p)) for p in paths), self.home_page.winfo_width() // 330)
+        if sig == getattr(self, "_sig", None):
+            return
+        self._sig = sig
+        self.draw_sidebar(paths)
+        self.draw_home(paths)
+        n = self.unread()
+        self.bell_btn.configure(text=f"🔔 {n}" if n else "🔔", fg_color=C["red"] if n else "#21262d",
+                                hover_color="#f85149" if n else "#30363d", width=60 if n else 44)
+
+    def commit_button(self, parent, p, **kw):
+        busy = self.pkey(p) in self.committing
+        return ctk.CTkButton(parent, text="⏳ Commit in corso…" if busy else "✔ Commit", fg_color=C["green"],
+                             hover_color=C["green_h"], text_color="#fff", state="disabled" if busy else "normal",
+                             border_width=1, border_color="#d8f3dc", font=("Segoe UI", 12, "bold"),
+                             command=lambda p=p: self.quick_commit(p), **kw)
+
+    def bell_widget(self, parent, p, **kw):
+        n, muted = self.unread(p), self.is_muted(p)
+        txt = "🔕" if muted else (f"🔔 {n}" if n else "🔔")
+        return ctk.CTkButton(parent, text=txt, width=34 if not n else 48, height=kw.pop("height", 26),
+                             fg_color=C["red"] if n else "transparent", hover_color="#f85149" if n else "#30363d",
+                             text_color="#fff" if n else (C["muted"] if muted else C["text"]),
+                             command=lambda p=p: self.show_notifications(p), **kw)
+
+    def draw_sidebar(self, paths):
         for w in self.recent_frame.winfo_children():
             w.destroy()
-        for p in self.cfg.d["recent"]:
-            if not os.path.isdir(p):
-                continue
-            row = ctk.CTkFrame(self.recent_frame, fg_color="transparent")
+        for p in paths:
+            st = self.st(p)
+            box = ctk.CTkFrame(self.recent_frame, fg_color="transparent")
+            box.pack(fill="x", pady=1)
+            row = ctk.CTkFrame(box, fg_color="transparent")
             row.pack(fill="x")
-            b = ctk.CTkButton(row, text="📁 " + (Path(p).name or p), anchor="w", fg_color="transparent",
-                              hover_color="#21262d", text_color=C["text"],
+            b = ctk.CTkButton(row, text=("📌 " if self.is_pinned(p) else "📁 ") + self.pname(p), anchor="w",
+                              fg_color="transparent", hover_color="#21262d", text_color=C["text"],
                               command=lambda p=p: self.set_folder(p))
             b.pack(side="left", fill="x", expand=True)
             b.bind("<Double-Button-1>", lambda e, p=p: self.open_project(p), add="+")
@@ -1307,29 +1606,290 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                  text_color=C["muted"], font=("Segoe UI", 16, "bold"))
             dots.configure(command=lambda p=p, d=dots: self.project_menu(p, d))
             dots.pack(side="right")
+            if self.unread(p) or self.is_muted(p):
+                self.bell_widget(row, p, height=24).pack(side="right")
+            if can_commit(st):
+                self.commit_button(box, p, height=26).pack(fill="x", padx=(8, 8), pady=(0, 4))
 
-    # ---------- nuovo progetto / menu progetto ----------
-    def project_menu(self, p, widget):
+    def draw_home(self, paths):
+        sf = self.home_sf
+        for w in sf.winfo_children():
+            w.destroy()
+        cols = self._home_cols = max(1, (self.home_page.winfo_width() - 60) // 330)
+        n = len(paths)
+        todo = sum(1 for p in paths if can_commit(self.st(p)))
+        self.home_sub.configure(text=f"{n} progett{'o' if n == 1 else 'i'}"
+                                + (f"  ·  {todo} con modifiche da salvare" if todo else "") + "  ·  doppio clic per aprire")
+        if not paths:
+            ctk.CTkLabel(sf, text="Nessun progetto, per ora.\nPremi  + Nuovo  per iniziare.", text_color=C["muted"],
+                         font=("Segoe UI", 14)).grid(row=0, column=0, pady=80, padx=40)
+            return
+        for i, p in enumerate(paths):
+            self.tile(sf, p).grid(row=i // cols, column=i % cols, padx=8, pady=8, sticky="n")
+
+    def tile(self, parent, p):
+        st, col = self.st(p), self.tile_color(p)
+        t = ctk.CTkFrame(parent, fg_color=col, corner_radius=16, width=310, height=200)
+        t.pack_propagate(False)
+        top = ctk.CTkFrame(t, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(12, 0))
+        ctk.CTkLabel(top, text=("📌 " if self.is_pinned(p) else "") + self.pname(p), font=("Segoe UI", 16, "bold"),
+                     text_color="#fff", anchor="w").pack(side="left", fill="x", expand=True)
+        dots = ctk.CTkButton(top, text="⋯", width=30, height=26, fg_color="transparent", hover_color="#2a2a3a",
+                             text_color="#fff", font=("Segoe UI", 16, "bold"))
+        dots.configure(command=lambda p=p, d=dots: self.project_menu(p, d))
+        dots.pack(side="right")
+        self.bell_widget(top, p).pack(side="right")
+        info = ctk.CTkFrame(t, fg_color="transparent")
+        info.pack(fill="x", padx=16, pady=(8, 0))
+        created = fmt_date(st.get("created_api") or st.get("created")) if (st.get("created_api") or st.get("created")) else "—"
+        last = fmt_date(st["last"]) if st.get("last") else "—"
+        for line in (f"Last commit : {last}", f"Data creazione : {created}"):
+            ctk.CTkLabel(info, text=line, text_color="#f0f0f0", font=("Segoe UI", 12), anchor="w").pack(fill="x")
+        if not st.get("repo"):
+            chip = "○ non ancora su GitHub"
+        elif not st.get("remote"):
+            chip = "● repo locale, senza remote"
+        elif can_commit(st):
+            chip = f"● {st.get('changes', 0)} file da salvare" + (f" · {st['ahead']} da inviare" if st.get("ahead") else "")
+        else:
+            chip = "● tutto salvato"
+        chip += "  ·  🤖 auto" if self.is_auto(p) else ""
+        ctk.CTkLabel(info, text=chip, text_color="#fff", font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
+        if can_commit(st):
+            self.commit_button(t, p, height=32).pack(side="bottom", fill="x", padx=14, pady=(0, 14))
+
+        def bind_all(w):
+            if isinstance(w, ctk.CTkButton):
+                return
+            w.bind("<Double-Button-1>", lambda e, p=p: self.open_project(p), add="+")
+            for c in w.winfo_children():
+                bind_all(c)
+        bind_all(t)
+        return t
+
+    # ---------- commit automatico (tasto verde) ----------
+    def quick_commit(self, p):
+        k = self.pkey(p)
+        if k in self.committing:
+            return
+        if not self.cfg.token:
+            messagebox.showinfo("GitQuick", "Inserisci il token GitHub nelle Impostazioni.")
+            return
+        self.committing.add(k)
+        self.refresh_recent()
+        self.log(f"→ commit automatico di «{self.pname(p)}»…")
+
+        def w():
+            try:
+                res = headless_push(self.cfg, p, organize=self.cfg.d.get("organize", True), force_ai=True, log=self.log)
+                self.log(f"✅ {res}" if res else "Nessuna modifica da salvare.")
+            except Exception as ex:
+                self.log(f"❌ {simple_error(ex)}")
+            finally:
+                self.committing.discard(k)
+                self.ui(self.refresh_states, False)
+        threading.Thread(target=w, daemon=True).start()
+
+    # ---------- notifiche ----------
+    def show_notifications(self, only=None):
+        d = ctk.CTkToplevel(self)
+        d.title("Notifiche" + (f" · {self.pname(only)}" if only else ""))
+        d.geometry("620x540")
+        d.configure(fg_color=C["bg"])
+        d.transient(self)
+        d.after(200, d.focus)
+        head = ctk.CTkFrame(d, fg_color="transparent")
+        head.pack(fill="x", padx=18, pady=(16, 6))
+        ctk.CTkLabel(head, text="Modifiche fatte da altri", font=("Segoe UI", 15, "bold")).pack(side="left")
+        lst = ctk.CTkScrollableFrame(d, fg_color=C["panel"], border_color=C["border"], border_width=1)
+        lst.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        projects = [only] if only else [p for p in self.cfg.d["recent"] if os.path.isdir(p)]
+
+        def draw():
+            for w in lst.winfo_children():
+                w.destroy()
+            shown = 0
+            for p in projects:
+                if self.is_muted(p):
+                    continue
+                for it in self.cfg.d["notif"].get(self.pkey(p), {}).get("items", []):
+                    shown += 1
+                    row = ctk.CTkFrame(lst, fg_color="#21262d" if not it.get("read") else "transparent", corner_radius=8)
+                    row.pack(fill="x", pady=3, padx=4)
+                    ctk.CTkLabel(row, text=f"{'● ' if not it.get('read') else ''}{self.pname(p)} · {it['author']} · "
+                                           f"{fmt_date(it['date'])}", text_color=C["muted"], anchor="w",
+                                 font=("Segoe UI", 11)).pack(fill="x", padx=10, pady=(6, 0))
+                    ctk.CTkLabel(row, text=it["msg"] or "(senza messaggio)", anchor="w", justify="left",
+                                 wraplength=470, font=("Segoe UI", 12, "bold" if not it.get("read") else "normal")
+                                 ).pack(side="left", fill="x", expand=True, padx=10, pady=(0, 8))
+                    self.btn(row, "Apri commit", lambda it=it: (it.__setitem__("read", True), self.cfg.save(),
+                                                                webbrowser.open(it["url"]), draw(), self.refresh_recent()),
+                             "blue", width=96, height=26).pack(side="right", padx=10, pady=(0, 8))
+            if not shown:
+                ctk.CTkLabel(lst, text="Nessuna notifica.\nQui compaiono i commit fatti da altri sui tuoi progetti.",
+                             text_color=C["muted"]).pack(pady=60)
+
+        def mark_all():
+            for p in projects:
+                for it in self.cfg.d["notif"].get(self.pkey(p), {}).get("items", []):
+                    it["read"] = True
+            self.cfg.save()
+            draw()
+            self.refresh_recent()
+        self.btn(head, "Segna tutte come lette", mark_all, width=150, height=28).pack(side="right")
+        draw()
+
+    # ---------- menu e azioni sul progetto ----------
+    def popup_menu(self, widget, title, entries):
+        """Menu a comparsa nello stile dell'app: scuro, angoli arrotondati, voci grandi con icona."""
         import tkinter as tk
-        m = tk.Menu(self, tearoff=0, bg="#21262d", fg=C["text"], activebackground=C["blue"],
-                    activeforeground="#fff", bd=0, font=("Segoe UI", 10))
-        m.add_command(label="▶  Apri programmi", command=lambda: self.open_project(p))
-        m.add_command(label="✎  Modifica (programmi del progetto)",
-                      command=lambda: (self.set_folder(p), self.project_programs_dialog()))
-        m.add_command(label="⟳  Sincronizza da GitHub (pull)", command=lambda: self.sync_project(p))
-        m.add_separator()
-        m.add_command(label="Elimina…", foreground=C["red"], activeforeground="#fff",
-                      command=lambda: self.delete_project(p))
-        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+        if getattr(self, "_popup", None) is not None:
+            try:
+                self._popup.destroy()
+            except Exception:
+                pass
+        KEY = "#010203"                                   # colore reso trasparente: da' gli angoli arrotondati
+        top = tk.Toplevel(self, bg=KEY)
+        self._popup = top
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        try:
+            top.attributes("-transparentcolor", KEY)
+        except tk.TclError:
+            pass
+        frame = ctk.CTkFrame(top, fg_color=C["panel"], border_color=C["border"], border_width=1, corner_radius=14)
+        frame.pack(padx=2, pady=2)
+
+        def close(_e=None):
+            if getattr(self, "_popup", None) is top:
+                self._popup = None
+            try:
+                top.destroy()
+            except Exception:
+                pass
+
+        def run(cmd):
+            close()
+            self.after(30, cmd)
+
+        ctk.CTkLabel(frame, text=title, text_color=C["muted"], font=("Segoe UI", 12, "bold"), anchor="w"
+                     ).pack(fill="x", padx=18, pady=(14, 4))
+        for e in entries:
+            if e is None:
+                ctk.CTkFrame(frame, height=1, fg_color=C["border"]).pack(fill="x", padx=14, pady=5)
+                continue
+            icon, label, cmd, *kind = e
+            danger = bool(kind and kind[0] == "danger")
+            hov, fg = ("#3d1f24" if danger else "#21262d"), (C["red"] if danger else C["text"])
+            row = ctk.CTkFrame(frame, height=40, width=290, corner_radius=8, fg_color="transparent")
+            row.pack(padx=8, pady=1)
+            row.pack_propagate(False)
+            li = ctk.CTkLabel(row, text=icon, width=34, font=("Segoe UI Emoji", 15), text_color=fg)
+            li.pack(side="left", padx=(8, 0))
+            lt = ctk.CTkLabel(row, text=label, anchor="w", font=("Segoe UI", 14), text_color=fg)
+            lt.pack(side="left", fill="x", expand=True, padx=(4, 0))
+            for w in (row, li, lt):
+                w.bind("<Enter>", lambda e, r=row, h=hov: r.configure(fg_color=h))
+                w.bind("<Leave>", lambda e, r=row: r.configure(fg_color="transparent"))
+                w.bind("<Button-1>", lambda e, c=cmd: run(c))
+                w.configure(cursor="hand2")
+        ctk.CTkFrame(frame, height=6, fg_color="transparent").pack()
+
+        top.update_idletasks()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        x = widget.winfo_rootx() + widget.winfo_width() - w
+        y = widget.winfo_rooty() + widget.winfo_height() + 4
+        x = max(8, min(x, self.winfo_screenwidth() - w - 8))
+        if y + h > self.winfo_screenheight() - 48:
+            y = max(8, widget.winfo_rooty() - h - 4)
+        top.geometry(f"+{x}+{y}")
+        top.bind("<Escape>", close)
+        top.bind("<FocusOut>", lambda e: top.after(120, lambda: close() if top.winfo_exists() and top.focus_get() is None
+                                                   else None))
+        top.focus_force()
+
+    def project_menu(self, p, widget):
+        auto = self.is_auto(p)
+        self.popup_menu(widget, self.pname(p), [
+            ("▶", "Apri programmi", lambda: self.open_project(p)),
+            ("✎", "Modifica", lambda: self.edit_project(p)),
+            ("✐", "Rinomina", lambda: self.rename_project(p)),
+            ("⧉", "Duplica", lambda: self.dup_project(p)),
+            None,
+            ("📌", "Togli dai fissati" if self.is_pinned(p) else "Fissa in alto", lambda: self.toggle_list("pinned", p)),
+            ("🔔" if self.is_muted(p) else "🔕", "Attiva notifiche" if self.is_muted(p) else "Disattiva notifiche",
+             lambda: self.toggle_list("muted", p)),
+            ("🤖", "Disattiva auto-commit" if auto else "Attiva auto-commit", lambda: self.set_auto(p, not auto)),
+            ("🎨", "Cambia colore", lambda: self.next_color(p)),
+            ("⟳", "Sincronizza da GitHub", lambda: self.sync_project(p)),
+            None,
+            ("🗑", "Elimina…", lambda: self.delete_project(p), "danger"),
+        ])
+
+    def toggle_list(self, name, p):
+        lst, k = self.cfg.d[name], self.pkey(p)
+        lst.remove(k) if k in lst else lst.append(k)
+        self.cfg.save()
+        self.refresh_recent()
+
+    def next_color(self, p):
+        cur = self.tile_color(p)
+        i = TILE_COLORS.index(cur) if cur in TILE_COLORS else -1
+        self.cfg.d["colors"][self.pkey(p)] = TILE_COLORS[(i + 1) % len(TILE_COLORS)]
+        self.cfg.save()
+        self.refresh_recent()
+
+    def edit_project(self, p):
+        self.set_folder(p)
+        self.show_page("edit")
+
+    def rename_project(self, p):
+        new = ctk.CTkInputDialog(text="Nuovo nome del progetto (solo nell'elenco di GitQuick):",
+                                 title="Rinomina").get_input()
+        if new and new.strip():
+            self.cfg.d["names"][self.pkey(p)] = new.strip()
+            self.cfg.save()
+            self.refresh_recent()
+
+    def dup_project(self, p):
+        new = ctk.CTkInputDialog(text="Titolo del nuovo progetto (la copia diventa una cartella nuova,\n"
+                                      "senza il collegamento git dell'originale):", title="Duplica").get_input()
+        if not new or not new.strip():
+            return
+        new = new.strip()
+        dest = Path(p).parent / new
+        if dest.exists():
+            messagebox.showwarning("Duplica", f"Esiste già «{dest}». Scegli un altro titolo.")
+            return
+        self.log(f"→ duplico «{self.pname(p)}» in «{new}»…")
+
+        def w():
+            try:
+                shutil.copytree(p, dest, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__", ".venv",
+                                                                       "venv", "dist", "build", "releases"))
+                self.cfg.add_recent(str(dest))
+                self.log(f"✅ Progetto «{new}» creato (da pubblicare con Commit & Push).")
+                self.ui(self.refresh_states, False)
+            except Exception as ex:
+                self.log(f"❌ {simple_error(ex)}")
+        threading.Thread(target=w, daemon=True).start()
 
     def delete_project(self, p):
-        name = Path(p).name or p
+        name = self.pname(p)
         if not messagebox.askyesno("Elimina progetto",
                                    f"Togliere «{name}» dalla lista di GitQuick?\n\n"
                                    "La cartella sul PC e la repository su GitHub NON vengono toccate."):
             return
+        k = self.pkey(p)
         self.cfg.remove_recent(p)
-        if getattr(self, "path", None) and os.path.normpath(self.path) == os.path.normpath(p):
+        for lst in ("pinned", "muted"):
+            if k in self.cfg.d[lst]:
+                self.cfg.d[lst].remove(k)
+        for dct in ("names", "colors", "notif"):
+            self.cfg.d[dct].pop(k, None)
+        self.cfg.save()
+        if getattr(self, "path", None) and self.pkey(self.path) == k:
             self.path = None
             self.path_lbl.configure(text="📁  Trascina qui una cartella oppure premi Sfoglia", text_color=C["muted"])
         self.refresh_recent()
@@ -1339,7 +1899,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         if not self.cfg.token:
             messagebox.showinfo("GitQuick", "Inserisci il token GitHub nelle Impostazioni.")
             return
-        self.log(f"→ sincronizzo «{Path(p).name}» da GitHub…")
+        self.log(f"→ sincronizzo «{self.pname(p)}» da GitHub…")
 
         def w():
             try:
@@ -1348,9 +1908,31 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 branch = git(p, "branch", "--show-current") or "main"
                 git(p, "pull", "--ff-only", "origin", branch, token=self.cfg.token)
                 self.log("✅ Progetto aggiornato.")
+                self.ui(self.refresh_states, False)
             except Exception as ex:
                 self.log(f"❌ {simple_error(ex)}")
         threading.Thread(target=w, daemon=True).start()
+
+    # ---------- caselle ridimensionabili ----------
+    def with_grip(self, parent, make):
+        """Box con un bordo inferiore trascinabile per cambiarne l'altezza."""
+        import tkinter as tk
+        box = ctk.CTkFrame(parent, fg_color="transparent")
+        w = make(box)
+        w.pack(fill="x")
+        sc = self._get_window_scaling()
+        grip = tk.Frame(box, height=max(5, int(6 * sc)), bg=C["border"], cursor="sb_v_double_arrow")
+        grip.pack(fill="x", pady=(2, 0))
+        st = {}
+
+        def press(e):
+            st["y"], st["h"] = e.y_root, w.cget("height")
+
+        def drag(e):
+            w.configure(height=max(40, int(st["h"] + (e.y_root - st["y"]) / sc)))
+        grip.bind("<Button-1>", press)
+        grip.bind("<B1-Motion>", drag)
+        return box, w
 
     def new_project(self):
         """+ Nuovo: crea un progetto da zero oppure carica un repository dal tuo GitHub."""
@@ -1370,6 +1952,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.set_folder(f)
                 self.mode.set("Nuovo")
                 self.on_mode("Nuovo")
+                self.show_page("edit")
 
         def gh_load():
             d.destroy()
@@ -1476,6 +2059,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                         self.set_folder(target)
                         self.mode.set("Già collegato")
                         self.on_mode("Già collegato")
+                        self.show_page("edit")
                         self.log(f"✅ «{r['full_name']}» sincronizzato in {target}")
                     self.after(0, done)
                 except Exception as ex:
@@ -1567,29 +2151,58 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.btn(row, "Salva e verifica", save, "green").pack(side="right")
         poll()
 
-    def toggle_auto(self):
+    def is_auto(self, p):
+        return self.pkey(p) in [self.pkey(x) for x in self.cfg.d.get("autopush", [])]
+
+    def set_auto(self, p, on):
+        key = self.pkey(p)
+        lst = [x for x in self.cfg.d.setdefault("autopush", []) if self.pkey(x) != key]
+        if on:
+            lst.append(os.path.normpath(p))
+        self.cfg.d["autopush"] = lst
+        self.cfg.save()
+        extra = ""
+        if on and not hook_installed():
+            set_hook(True)
+            extra = "\n\nHo installato anche l'hook di Claude Code (~/.claude/settings.json)."
+        name = self.pname(p)
+        if on:
+            messagebox.showinfo("GitQuick", f"✅ Auto-commit ATTIVO per «{name}»\n\n"
+                                "• Claude Code: commit + push alla fine di ogni risposta.\n"
+                                "• Qualsiasi altra IA (Codex, DeepSeek, Gemini…): commit + push dopo 90 secondi senza "
+                                "modifiche ai file, finché GitQuick è aperto.\n\n"
+                                "Non serve fare altro. Puoi spegnerlo quando vuoi, anche mentre l'IA lavora."
+                                "\nSe il progetto non è ancora su GitHub, il commit parte appena lo pubblichi." + extra)
+        else:
+            messagebox.showinfo("GitQuick", f"⏸ Auto-commit DISATTIVATO per «{name}»")
+        if getattr(self, "path", None) and self.pkey(self.path) == key:
+            self.v_auto.set(on)
+        self.log(f"🤖 Auto-commit {'attivo' if on else 'disattivato'}: {name}")
+        self.refresh_recent()
+
+    def toggle_auto(self):  # casella in Modifica
         if not self.path:
             self.v_auto.set(False)
             messagebox.showinfo("GitQuick", "Prima scegli una cartella.")
             return
-        key = os.path.normcase(os.path.normpath(self.path))
-        lst = [x for x in self.cfg.d.setdefault("autopush", []) if os.path.normcase(os.path.normpath(x)) != key]
-        if self.v_auto.get():
-            if not self.remote:
-                self.v_auto.set(False)
-                messagebox.showinfo("GitQuick", "Questo progetto non ha ancora un remote su GitHub.\n"
-                                    "Fai prima un 'Commit & Push' normale da GitQuick, poi attiva l'auto-push.")
-                return
-            lst.append(os.path.normpath(self.path))
-            if not hook_installed() and messagebox.askyesno(
-                    "GitQuick", "Per far funzionare l'auto-push serve l'hook di Claude Code.\n"
-                                "Lo installo ora in ~/.claude/settings.json?"):
-                set_hook(True)
-                self.log("🔗 Hook di Claude Code installato.")
-            self.log("🤖 Auto-push attivo: a ogni fine risposta di Claude Code in questa cartella, "
-                     "commit + push automatici.")
-        self.cfg.d["autopush"] = lst
-        self.cfg.save()
+        self.set_auto(self.path, self.v_auto.get())
+
+    def auto_watch(self):
+        """IA qualsiasi: se un progetto con auto-commit ha modifiche ferme da 90 s, fa commit + push."""
+        if self.busy or not self.cfg.token:
+            return
+        for p in self.cfg.d["recent"]:
+            k = self.pkey(p)
+            st = self.states.get(k, {})
+            if not (self.is_auto(p) and can_commit(st)) or k in self.committing:
+                continue
+            sig = (st.get("changes"), st.get("ahead"), st.get("last"))
+            if st.get("quiet", 0) < 90 or self._auto_tried.get(k) == sig:
+                continue
+            self._auto_tried[k] = sig                   # se fallisce non riprovo all'infinito sulla stessa situazione
+            self.log(f"🤖 «{self.pname(p)}»: modifiche ferme da 90 s, faccio commit automatico")
+            self.quick_commit(p)
+            break
 
     def open_project(self, p):
         self.set_folder(p)
@@ -2229,6 +2842,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.busy = False
                 self.ui(self.run_btn.configure, state="normal", text="Commit  &  Push")
                 self.inspect(o["path"])
+                self.refresh_states(api=False)
         threading.Thread(target=w, daemon=True).start()
 
     LFS_INFO = (

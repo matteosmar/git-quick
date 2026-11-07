@@ -1,4 +1,4 @@
-# GitQuick
+﻿# GitQuick
 
 Commit, push e creazione di repository GitHub in un click, con stile GitHub Desktop.
 
@@ -15,6 +15,8 @@ Commit, push e creazione di repository GitHub in un click, con stile GitHub Desk
 - **Installatori**: gli `.exe`/`.msi` vanno nella cartella `releases/` (ignorata da git, come si fa professionalmente:
   i binari non devono finire nella storia del repository) e dopo il push vengono pubblicati come **GitHub Release**
   (tag ricavato dal nome, es. `v1.2.0`). Serve il permesso `repo` del token.
+
+- **Home** con una box colorata per progetto (ultimo commit, data creazione, notifiche), pulsante **Commit** verde automatico (IA) per i progetti con modifiche, progetti fissabili, notifiche dei commit fatti da altri (campanella rossa), aggiornamento con ⟳. Nella pagina Modifica le caselle si allargano trascinando il bordo inferiore.
 
 ## Requisiti
 Windows, Git installato. Per ricompilare: Python 3 con `customtkinter tkinterdnd2 requests pyinstaller pywin32 pillow`.
@@ -38,3 +40,4 @@ Impostazioni, token e chiavi sono in `%APPDATA%\GitQuick` (cifrati con Windows),
 - L'installatore (`GitQuick_Installa_*.exe`) rileva se GitQuick è già installato e propone **Aggiorna**, **Reinstalla** o **Disinstalla**.
 - Aggiornando, impostazioni, token e chiavi restano; il vecchio sorgente va in `sorgente_precedente`.
 - Disinstallando, può salvare token e chiavi in **`Token Api Key.txt`** sul desktop (in chiaro: cancellalo dopo averli messi al sicuro).
+
