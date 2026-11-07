@@ -190,7 +190,7 @@ class GitError(Exception):
     pass
 
 
-def git(cwd, *args, token=None, check=True):
+def git(cwd, *args, token=None, check=True, timeout=None):
     cmd = ["git"]
     if token:
         basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -198,8 +198,11 @@ def git(cwd, *args, token=None, check=True):
     cmd += list(args)
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     t0 = time.time()
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", creationflags=NO_WINDOW, env=env)
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=NO_WINDOW, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GitError(f"git {' '.join(args)}: tempo scaduto")
     LOG.debug("git %s | cwd=%s | rc=%s | %.2fs%s", " ".join(args), cwd, r.returncode, time.time() - t0,
               " | con token" if token else "")
     if r.returncode != 0:
@@ -348,13 +351,14 @@ def project_context(root):
     return "\n".join(parts)[:10000]
 
 
-def change_context(root):
-    status = git(root, "status", "--porcelain", "-uall", check=False)
+def change_context(root, only=None):
+    spec = ["--", *only] if only else []
+    status = git(root, "status", "--porcelain", "-uall", *spec, check=False)
     ctx = ["MODIFICHE:\n" + status[:3000]]
     has_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
                               creationflags=NO_WINDOW).returncode == 0
     if has_head:
-        ctx.append("DIFF:\n" + git(root, "diff", "HEAD", "--unified=2", check=False)[:9000])
+        ctx.append("DIFF:\n" + git(root, "diff", "HEAD", "--unified=2", *spec, check=False)[:9000])
         for line in status.splitlines():
             if line.startswith("??") and sum(len(x) for x in ctx) < 12000:
                 f = line[3:].strip().strip('"')
@@ -573,7 +577,7 @@ def choose_reserve(name, key, ids, main, tries=5):
     return ""
 
 
-def local_commit_message(root, lang="Italiano"):
+def local_commit_message(root, lang="Italiano", only=None):
     """Titolo del commit senza IA: breve e leggibile."""
     en = lang == "English"
     has_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
@@ -581,7 +585,7 @@ def local_commit_message(root, lang="Italiano"):
     if not has_head:
         return "Initial commit" if en else "Primo commit"
     names = []
-    for l in git(root, "status", "--porcelain", "-uall", check=False).splitlines():
+    for l in git(root, "status", "--porcelain", "-uall", *(["--", *only] if only else []), check=False).splitlines():
         if l.strip():  # git toglie lo spazio iniziale della prima riga: tolgo io la sigla di stato
             names.append(re.sub(r"^\s*\S+\s+", "", l).split(" -> ")[-1].strip().strip('"'))
     verb = "Update" if en else "Aggiorna"
@@ -749,11 +753,11 @@ def _ai_call(cfg, system, prompt, max_tokens, model, tries=3, timeout=40):
     return r.json()["choices"][0]["message"]["content"].strip()
 
 
-def ai_commit(cfg, root):
+def ai_commit(cfg, root, only=None):
     s = (f"Sei un assistente per Git. Scrivi in {cfg.d['lang']} un messaggio di commit per le modifiche "
          "date: prima riga breve, semplice e facile da ricordare, max 50 caratteri (es. 'feat: aggiunge il login'), "
          "poi riga vuota e al massimo 4 punti elenco se utili. Rispondi SOLO con il messaggio.")
-    return ai_call(cfg, s, change_context(root), 500).strip("`").strip()
+    return ai_call(cfg, s, change_context(root, only), 500).strip("`").strip()
 
 
 def ai_repo_meta(cfg, root):
@@ -937,7 +941,7 @@ def publish_installers(token, remote, root, files, log):
         log(f"→ installatore pubblicato: {rel['html_url']}")
 
 
-def headless_push(cfg, root, organize=False, force_ai=False, log=lambda m: None, publish=True):
+def headless_push(cfg, root, organize=False, force_ai=False, log=lambda m: None, publish=True, only=None):
     """Commit + pull --rebase + push senza interfaccia. Non crea mai repository."""
     tok = cfg.token
     if not tok:
@@ -956,12 +960,16 @@ def headless_push(cfg, root, organize=False, force_ai=False, log=lambda m: None,
         with open(gi, "a", encoding="utf-8") as f:
             f.write("\n.env\n")
     installers = []
-    if organize:
+    if organize and not only:
         installers = organize_project(root, log)
         if installers and (not gi.exists() or "releases/" not in gi.read_text(encoding="utf-8", errors="ignore")):
             with open(gi, "a", encoding="utf-8") as f:
                 f.write("\n# Installatori: vanno nelle Release di GitHub, non nella storia di git\nreleases/\n")
-    git(root, "add", "-A")
+    if only:                                   # commit solo dei file scelti nella finestra delle modifiche
+        git(root, "reset", "-q", check=False)
+        git(root, "add", "-A", "--", *only)
+    else:
+        git(root, "add", "-A")
     staged = git(root, "diff", "--cached", "--name-only").splitlines()
     big = [f for f in staged if os.path.exists(os.path.join(root, f))
            and os.path.getsize(os.path.join(root, f)) > 95 * 1024 * 1024]
@@ -973,10 +981,10 @@ def headless_push(cfg, root, organize=False, force_ai=False, log=lambda m: None,
         body = ""
         if (force_ai or cfg.d.get("ai")) and ai_configured(cfg):
             try:
-                summary, _, body = ai_commit(cfg, root).partition("\n")
+                summary, _, body = ai_commit(cfg, root, only).partition("\n")
             except Exception:
                 summary = ""
-        summary = summary.strip()[:72] or (local_commit_message(root, cfg.d.get("lang")) if force_ai
+        summary = summary.strip()[:72] or (local_commit_message(root, cfg.d.get("lang"), only) if force_ai
                                             else f"Claude Code: aggiorna {len(staged)} file")
         git(root, "commit", "-m", summary, *(["-m", body.strip()] if body.strip() else []))
     else:
@@ -1120,9 +1128,10 @@ def fmt_date(iso):
         return "—"
 
 
-def project_snapshot(p):
+def project_snapshot(p, fetch_token=None):
     """Stato locale di una cartella-progetto (solo comandi git, nessuna rete)."""
-    d = {"repo": False, "changes": 0, "ahead": 0, "last": "", "created": "", "remote": "", "full": "", "branch": ""}
+    d = {"repo": False, "changes": 0, "ahead": 0, "behind": 0, "last": "", "created": "", "remote": "", "full": "",
+         "branch": ""}
     try:
         if not os.path.isdir(p) or not is_repo(p):
             return d
@@ -1132,6 +1141,15 @@ def project_snapshot(p):
         if m:
             d["full"] = f"{m.group(1)}/{m.group(2)}"
         d["branch"] = git(p, "branch", "--show-current", check=False)
+        br = d["branch"] or "main"
+        if fetch_token and d["remote"]:                    # fetch: scarica lo stato del remoto (nessuna modifica locale)
+            try:
+                git(p, "fetch", "origin", br, token=fetch_token, check=False, timeout=30)
+            except Exception:
+                LOG.info("fetch fallito per %s", p)
+        if git(p, "rev-parse", "--verify", "-q", f"origin/{br}", check=False):
+            b = git(p, "rev-list", "--count", f"HEAD..origin/{br}", check=False)
+            d["behind"] = int(b) if b.isdigit() else 0
         lines = [l for l in git(p, "status", "--porcelain", "-uall", check=False).splitlines() if l.strip()]
         d["changes"] = len(lines)
         a = git(p, "rev-list", "--count", "@{u}..HEAD", check=False)
@@ -1146,6 +1164,11 @@ def project_snapshot(p):
 
 def can_commit(st):
     return bool(st.get("repo") and st.get("remote") and (st.get("changes") or st.get("ahead")))
+
+
+def differs(st):
+    """Locale e GitHub sono diversi (modifiche, commit da inviare o novita' su GitHub): il pulsante compare."""
+    return bool(st.get("repo") and st.get("remote") and (st.get("changes") or st.get("ahead") or st.get("behind")))
 
 
 # ───────────────────────── AI-Auto commit: IA disponibili e pannello ─────────────────────────
@@ -1357,6 +1380,230 @@ class AIAutoPanel(ctk.CTkFrame):
         self.app.log(f"⏸ AI-Auto commit disattivato per «{self.app.pname(self.project)}».")
         if self.on_done:
             self.on_done()
+
+
+# ───────────────────────── finestra delle modifiche (stile GitHub Desktop) ─────────────────────────
+def git_raw(cwd, *args):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=NO_WINDOW)
+    return r.stdout
+
+
+def status_entries(p):
+    """File modificati: [{xy, path, old, kind}] (kind: mod / new / del / ren)."""
+    parts = git_raw(p, "status", "--porcelain", "-z", "-uall").split("\0")
+    out, i = [], 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        xy, path, old = e[:2], e[3:], None
+        if "R" in xy or "C" in xy:
+            old = parts[i] if i < len(parts) else None
+            i += 1
+        kind = "new" if "?" in xy or "A" in xy else "del" if "D" in xy else "ren" if "R" in xy else "mod"
+        out.append({"xy": xy, "path": path, "old": old, "kind": kind})
+    return out
+
+
+def parse_diff(text):
+    """Diff unificato -> righe (tipo, n_vecchio, n_nuovo, testo)."""
+    rows, o, n, inh = [], 0, 0, False
+    for line in text.splitlines():
+        if line.startswith("diff --git"):
+            inh = False
+        elif line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            o, n = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+            inh = True
+            rows.append(("hunk", None, None, line))
+        elif inh and line.startswith("+"):
+            rows.append(("add", None, n, line[1:]))
+            n += 1
+        elif inh and line.startswith("-"):
+            rows.append(("del", o, None, line[1:]))
+            o += 1
+        elif inh and line.startswith("\\"):
+            rows.append(("ctx", None, None, line))
+        elif inh:
+            rows.append(("ctx", o, n, line[1:] if line.startswith(" ") else line))
+            o += 1
+            n += 1
+    return rows
+
+
+def file_rows(p, ent):
+    """Righe di diff per un file (anche nuovo/binario)."""
+    full = os.path.join(p, ent["path"])
+    if ent["kind"] != "new":
+        text = git_raw(p, "diff", "HEAD", "-M", "--unified=3", "--", *([ent["old"]] if ent.get("old") else []), ent["path"])
+        if "Binary files" in text:
+            return [("hunk", None, None, "File binario")]
+        rows = parse_diff(text)
+        if rows or ent["kind"] == "del":
+            return rows
+    try:
+        with open(full, "rb") as f:
+            raw = f.read(400_000)
+        if b"\0" in raw[:8000]:
+            return [("hunk", None, None, f"File binario ({os.path.getsize(full) // 1024} KB)")]
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [("hunk", None, None, f"@@ file nuovo, {len(lines)} righe @@")] + [("add", None, i + 1, l) for i, l in enumerate(lines)]
+
+
+class DiffWindow(ctk.CTkToplevel):
+    """File modificati a sinistra (riquadri selezionabili), diff a destra. 'Salva' = commit dei soli file scelti."""
+    GLYPH = {"mod": ("●", "#d29922"), "new": ("+", "#3fb950"), "del": ("−", "#f85149"), "ren": ("➜", "#58a6ff")}
+
+    def __init__(self, app, p):
+        super().__init__(app)
+        self.app, self.p = app, p
+        self.title(f"Modifiche · {app.pname(p)}")
+        self.geometry("1080x700")
+        self.minsize(820, 480)
+        self.configure(fg_color=C["bg"])
+        self.transient(app)
+        self.entries, self.vars, self.rowf, self.current = [], {}, {}, None
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        left = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0, width=330, border_color=C["border"], border_width=1)
+        left.grid(row=0, column=0, sticky="nsew")
+        left.grid_propagate(False)
+        left.grid_rowconfigure(1, weight=1)
+        head = ctk.CTkFrame(left, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        self.v_all = ctk.BooleanVar(value=True)
+        self.all_cb = self.square(head, "", self.v_all, self.toggle_all)
+        self.all_cb.pack(side="left")
+        self.count = ctk.CTkLabel(head, text="", font=("Segoe UI", 13, "bold"), anchor="w")
+        self.count.pack(side="left", padx=(8, 0))
+        self.lst = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.lst.grid(row=1, column=0, sticky="nsew", padx=4)
+
+        right = ctk.CTkFrame(self, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew")
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(1, weight=1)
+        self.fhead = ctk.CTkLabel(right, text="", anchor="w", font=("Segoe UI", 13, "bold"))
+        self.fhead.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
+        self.tb = ctk.CTkTextbox(right, fg_color="#0d1117", border_color=C["border"], border_width=1,
+                                 font=("Consolas", 12), wrap="none", text_color=C["text"])
+        self.tb.grid(row=1, column=0, sticky="nsew", padx=(0, 12), pady=(0, 8))
+        for tag, kw in (("add", dict(background="#12261e", foreground="#aff5b4")),
+                        ("del", dict(background="#301a1f", foreground="#ffdcd7")),
+                        ("gadd", dict(background="#1b4332", foreground="#7ee2a8")),
+                        ("gdel", dict(background="#4a2229", foreground="#ff9aa2")),
+                        ("hunk", dict(background="#161b22", foreground="#79c0ff")),
+                        ("gut", dict(foreground="#6e7681"))):
+            self.tb.tag_config(tag, **kw)
+
+        bar = ctk.CTkFrame(self, fg_color=C["panel"], corner_radius=0, border_color=C["border"], border_width=1)
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.info = ctk.CTkLabel(bar, text="Il commit è scritto dall'IA e inviato a GitHub. Deseleziona i file da lasciare fuori.",
+                                 text_color=C["muted"], anchor="w")
+        self.info.pack(side="left", padx=14, pady=8)
+        self.b_save = app.btn(bar, "Salva", self.save, "green", height=30, width=110)
+        self.b_save.pack(side="right", padx=(6, 12), pady=8)
+        app.btn(bar, "Chiudi", self.destroy, height=30, width=80).pack(side="right", pady=8)
+        self.after(150, self.reload)
+
+    @staticmethod
+    def square(parent, text, var, cmd):
+        return ctk.CTkCheckBox(parent, text=text, variable=var, command=cmd, width=22, checkbox_width=18,
+                               checkbox_height=18, corner_radius=3, border_width=2, fg_color=C["blue"],
+                               hover_color="#388bfd", border_color="#6e7681")
+
+    def reload(self):
+        self.entries = status_entries(self.p)
+        keep = {e["path"]: self.vars[e["path"]].get() for e in self.entries if e["path"] in self.vars}
+        for w in self.lst.winfo_children():
+            w.destroy()
+        self.vars, self.rowf = {}, {}
+        for e in self.entries:
+            v = ctk.BooleanVar(value=keep.get(e["path"], True))
+            self.vars[e["path"]] = v
+            row = ctk.CTkFrame(self.lst, fg_color="transparent", corner_radius=6, height=30)
+            row.pack(fill="x", pady=1)
+            self.square(row, "", v, self.update_state).pack(side="left", padx=(6, 0))
+            g, col = self.GLYPH[e["kind"]]
+            gl = ctk.CTkLabel(row, text=g, width=18, text_color=col, font=("Segoe UI", 13, "bold"))
+            gl.pack(side="left")
+            name = os.path.basename(e["path"])
+            folder = os.path.dirname(e["path"])
+            nl = ctk.CTkLabel(row, text=name + (f"   {folder}" if folder else ""), anchor="w", font=("Segoe UI", 12))
+            nl.pack(side="left", fill="x", expand=True, padx=(2, 4))
+            for w in (row, gl, nl):
+                w.bind("<Button-1>", lambda ev, e=e: self.show(e))
+            self.rowf[e["path"]] = row
+        self.update_state()
+        if self.entries:
+            self.show(next((e for e in self.entries if e["path"] == self.current), self.entries[0]))
+        else:
+            self.current = None
+            self.show_commits()
+
+    def update_state(self):
+        n = sum(v.get() for v in self.vars.values())
+        tot = len(self.entries)
+        self.count.configure(text=f"{tot} file modificat{'o' if tot == 1 else 'i'}" if tot else "Nessuna modifica locale")
+        self.v_all.set(bool(tot) and n == tot)
+        self.b_save.configure(text=f"Salva ({n})" if n else "Salva", state="normal" if n else "disabled")
+
+    def toggle_all(self):
+        for v in self.vars.values():
+            v.set(self.v_all.get())
+        self.update_state()
+
+    def show(self, ent):
+        self.current = ent["path"]
+        for k, r in self.rowf.items():
+            r.configure(fg_color="#21262d" if k == ent["path"] else "transparent")
+        rows = file_rows(self.p, ent)
+        adds, dels = sum(r[0] == "add" for r in rows), sum(r[0] == "del" for r in rows)
+        self.fhead.configure(text=f"{ent['path']}     +{adds}  −{dels}")
+        tb = self.tb
+        tb.configure(state="normal")
+        tb.delete("1.0", "end")
+        if not rows:
+            tb.insert("end", "Nessuna differenza da mostrare.")
+        for kind, o, n, text in rows[:4000]:
+            if kind == "hunk":
+                tb.insert("end", f"{text}\n", "hunk")
+                continue
+            gut = f"{'' if o is None else o:>5} {'' if n is None else n:>5}  "
+            sign = {"add": "+", "del": "−", "ctx": " "}[kind]
+            tb.insert("end", gut, {"add": "gadd", "del": "gdel"}.get(kind, "gut"))
+            tb.insert("end", f" {sign} {text}\n", kind if kind != "ctx" else "")
+        if len(rows) > 4000:
+            tb.insert("end", f"\n… altre {len(rows) - 4000} righe non mostrate")
+        tb.configure(state="disabled")
+
+    def show_commits(self):
+        """Nessuna modifica locale: mostra i commit da inviare / nuovi su GitHub."""
+        st = self.app.st(self.p)
+        br = st.get("branch") or "main"
+        up = git_raw(self.p, "log", "--format=%h  %s", f"origin/{br}..HEAD").strip()
+        down = git_raw(self.p, "log", "--format=%h  %s", f"HEAD..origin/{br}").strip()
+        self.fhead.configure(text="Differenze con GitHub")
+        self.tb.configure(state="normal")
+        self.tb.delete("1.0", "end")
+        self.tb.insert("end", "Commit da inviare a GitHub:\n" + (up or "  nessuno") + "\n\n", "hunk")
+        self.tb.insert("end", "Commit nuovi su GitHub (usa «Aggiorna»):\n" + (down or "  nessuno") + "\n", "hunk")
+        self.tb.configure(state="disabled")
+
+    def save(self):
+        files = []
+        for e in self.entries:
+            if self.vars[e["path"]].get():
+                files += [e["path"]] + ([e["old"]] if e.get("old") else [])
+        if not files:
+            return
+        self.b_save.configure(state="disabled", text="Salvo…")
+        self.app.commit_selected(self.p, files, cb=lambda: self.winfo_exists() and self.reload())
 
 
 class App(ctk.CTk, TkinterDnD.DnDWrapper):
@@ -1634,7 +1881,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
     def ordered(self):
         """Fissati in alto, poi quelli con modifiche da salvare, poi gli altri (stesso ordine in Home e Modifica)."""
         paths = [p for p in self.cfg.d["recent"] if os.path.isdir(p)]
-        return sorted(paths, key=lambda p: (0 if self.is_pinned(p) else 1, 0 if can_commit(self.st(p)) else 1))
+        return sorted(paths, key=lambda p: (0 if self.is_pinned(p) else 1, 0 if differs(self.st(p)) else 1))
 
     def unread(self, p=None):
         if p is not None:
@@ -1659,7 +1906,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                 snaps = {}
                 for p in paths:
                     k = self.pkey(p)
-                    sn = project_snapshot(p)
+                    sn = project_snapshot(p, self.cfg.token if api else None)
                     sn["created_api"] = self.states.get(k, {}).get("created_api", "")
                     snaps[k] = sn
                 if api and self.cfg.token:
@@ -1792,11 +2039,23 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
                                 hover_color="#f85149" if n else "#30363d", width=60 if n else 44)
 
     def commit_button(self, parent, p, **kw):
-        busy = self.pkey(p) in self.committing
-        return ctk.CTkButton(parent, text="⏳ Commit in corso…" if busy else "✔ Commit", fg_color=C["green"],
-                             hover_color=C["green_h"], text_color="#fff", state="disabled" if busy else "normal",
-                             border_width=1, border_color="#d8f3dc", font=("Segoe UI", 12, "bold"),
-                             command=lambda p=p: self.quick_commit(p), **kw)
+        k = self.pkey(p)
+        busy = k in self.committing
+        pull = not can_commit(self.st(p))               # solo novita' su GitHub: il pulsante scarica
+        label = "⏳ Commit in corso…" if busy else ("⬇ Aggiorna" if pull else "✔ Commit")
+        col, hov = (C["blue"], "#388bfd") if pull else (C["green"], C["green_h"])
+        return ctk.CTkButton(parent, text=label, fg_color=col, hover_color=hov, text_color="#fff",
+                             state="disabled" if busy else "normal", border_width=1, border_color="#d8f3dc",
+                             font=("Segoe UI", 12, "bold"), command=lambda p=p: self.quick_commit(p), **kw)
+
+    def action_row(self, parent, p, h):
+        """Pulsante Commit + matita (finestra delle modifiche)."""
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        ctk.CTkButton(row, text="✎", width=h, height=h, fg_color="#161b22", hover_color="#21262d", text_color="#fff",
+                      border_width=1, border_color="#8b949e", font=("Segoe UI", 14),
+                      command=lambda p=p: self.open_diff(p)).pack(side="right", padx=(6, 0))
+        self.commit_button(row, p, height=h).pack(side="left", fill="x", expand=True)
+        return row
 
     def bell_widget(self, parent, p, **kw):
         n, muted = self.unread(p), self.is_muted(p)
@@ -1826,8 +2085,8 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             dots.pack(side="right")
             if self.unread(p) or self.is_muted(p):
                 self.bell_widget(row, p, height=24).pack(side="right")
-            if can_commit(st):
-                self.commit_button(box, p, height=26).pack(fill="x", padx=(8, 8), pady=(0, 4))
+            if differs(st):
+                self.action_row(box, p, 26).pack(fill="x", padx=(8, 8), pady=(0, 4))
 
     def draw_home(self, paths):
         sf = self.home_sf
@@ -1835,9 +2094,9 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             w.destroy()
         cols = self._home_cols = max(1, (self.home_page.winfo_width() - 60) // 330)
         n = len(paths)
-        todo = sum(1 for p in paths if can_commit(self.st(p)))
+        todo = sum(1 for p in paths if differs(self.st(p)))
         self.home_sub.configure(text=f"{n} progett{'o' if n == 1 else 'i'}"
-                                + (f"  ·  {todo} con modifiche da salvare" if todo else "") + "  ·  doppio clic per aprire")
+                                + (f"  ·  {todo} da allineare" if todo else "") + "  ·  doppio clic per aprire")
         if not paths:
             ctk.CTkLabel(sf, text="Nessun progetto, per ora.\nPremi  + Nuovo  per iniziare.", text_color=C["muted"],
                          font=("Segoe UI", 14)).grid(row=0, column=0, pady=80, padx=40)
@@ -1868,14 +2127,17 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
             chip = "○ non ancora su GitHub"
         elif not st.get("remote"):
             chip = "● repo locale, senza remote"
-        elif can_commit(st):
-            chip = f"● {st.get('changes', 0)} file da salvare" + (f" · {st['ahead']} da inviare" if st.get("ahead") else "")
+        elif differs(st):
+            parts = ([f"{st['changes']} file da salvare"] if st.get("changes") else []) \
+                + ([f"{st['ahead']} da inviare"] if st.get("ahead") else []) \
+                + ([f"{st['behind']} nuovi su GitHub"] if st.get("behind") else [])
+            chip = "● " + " · ".join(parts)
         else:
             chip = "● tutto salvato"
         chip += "  ·  🤖 AI-Auto commit" if self.is_armed(p) else ""
         ctk.CTkLabel(info, text=chip, text_color="#fff", font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
-        if can_commit(st):
-            self.commit_button(t, p, height=32).pack(side="bottom", fill="x", padx=14, pady=(0, 14))
+        if differs(st):
+            self.action_row(t, p, 32).pack(side="bottom", fill="x", padx=14, pady=(0, 14))
 
         def bind_all(w):
             if isinstance(w, ctk.CTkButton):
@@ -1888,12 +2150,50 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
 
     # ---------- commit automatico (tasto verde) ----------
     def quick_commit(self, p):
+        """Tasto Commit: commit automatico (con IA) se ci sono modifiche o commit da inviare; se c'e' solo
+        qualcosa di nuovo su GitHub, scarica gli aggiornamenti (pull)."""
         k = self.pkey(p)
         if k in self.committing:
             return
         if not self.cfg.token:
             messagebox.showinfo("GitQuick", "Inserisci il token GitHub nelle Impostazioni.")
             return
+        st = self.st(p)
+        if can_commit(st):
+            self._do_commit(p)
+        elif st.get("behind"):
+            self.sync_project(p)
+
+    def open_diff(self, p):
+        DiffWindow(self, p)
+
+    def commit_selected(self, p, files, cb=None):
+        """Commit + push solo dei file scelti nella finestra delle modifiche."""
+        k = self.pkey(p)
+        if k in self.committing:
+            return
+        if not self.cfg.token:
+            messagebox.showinfo("GitQuick", "Inserisci il token GitHub nelle Impostazioni.")
+            return
+        self.committing.add(k)
+        self.refresh_recent()
+        self.log(f"→ salvo {len(files)} file di «{self.pname(p)}»…")
+
+        def w():
+            try:
+                res = headless_push(self.cfg, p, organize=False, force_ai=True, log=self.log, only=files)
+                self.log(f"✅ {res}" if res else "Nessuna modifica da salvare.")
+            except Exception as ex:
+                self.log(f"❌ {simple_error(ex)}")
+            finally:
+                self.committing.discard(k)
+                self.ui(self.refresh_states, False)
+                if cb:
+                    self.ui(cb)
+        threading.Thread(target=w, daemon=True).start()
+
+    def _do_commit(self, p):
+        k = self.pkey(p)
         self.committing.add(k)
         self.refresh_recent()
         self.log(f"→ commit automatico di «{self.pname(p)}»…")
