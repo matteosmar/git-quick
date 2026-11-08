@@ -2279,9 +2279,17 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         frame = ctk.CTkFrame(top, fg_color=C["panel"], border_color=C["border"], border_width=1, corner_radius=14)
         frame.pack(padx=2, pady=2)
 
+        outside = []                                      # id dei bind sulla finestra principale (clic fuori = chiude)
+
         def close(_e=None):
             if getattr(self, "_popup", None) is top:
                 self._popup = None
+            for seq, i in outside:
+                try:
+                    self.unbind(seq, i)
+                except Exception:
+                    pass
+            outside.clear()
             try:
                 top.destroy()
             except Exception:
@@ -2326,6 +2334,12 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         top.bind("<FocusOut>", lambda e: top.after(120, lambda: close() if top.winfo_exists() and top.focus_get() is None
                                                    else None))
         top.focus_force()
+
+        def arm():  # in ritardo: il clic che ha aperto il menu non deve chiuderlo subito
+            if top.winfo_exists():
+                for seq in ("<Button-1>", "<Button-3>"):
+                    outside.append((seq, self.bind(seq, close, add="+")))
+        self.after(150, arm)
 
     def project_menu(self, p, widget):
         auto = self.is_armed(p)
@@ -2740,7 +2754,7 @@ class App(ctk.CTk, TkinterDnD.DnDWrapper):
         self.auto_status.pack(fill="x", padx=24, pady=(0, 10))
         card = self.card(self.auto_page)
         card.pack(padx=22, anchor="w")
-        AIAutoPanel(card, self, full=True, size=160).pack(padx=18, pady=16)
+        AIAutoPanel(card, self, full=True, size=160, on_done=lambda: self.show_page("home")).pack(padx=18, pady=16)
         self.update_auto_status()
 
     def show_auto_projects(self):
